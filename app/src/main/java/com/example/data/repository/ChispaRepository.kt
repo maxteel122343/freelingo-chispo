@@ -4,14 +4,23 @@ import com.example.data.ai.TutorAiRepository
 import com.example.data.local.ChispaDao
 import com.example.data.local.ConversationEntity
 import com.example.data.local.FlashcardEntity
+import com.example.data.local.GameSessionEntity
+import com.example.data.local.GrammarPracticeSessionEntity
+import com.example.data.local.GrammarTopicEntity
 import com.example.data.local.MessageEntity
+import com.example.data.local.PhrasebookEntryEntity
 import com.example.data.local.PreferencesStore
+import com.example.data.local.SituationHistoryEntity
 import com.example.data.local.StudyLessonEntity
 import com.example.data.local.TutorMemoryEntity
 import com.example.data.local.UserLanguageEntity
 import com.example.data.local.UserPreferences
+import com.example.data.model.ActiveGrammarVoiceContext
 import com.example.data.model.CefrLevel
+import com.example.data.model.GameMode
+import com.example.data.model.GameType
 import com.example.data.model.MemoryCategory
+import com.example.data.model.PracticeCatalog
 import com.example.data.model.RoastIntensity
 import com.example.data.model.SeedCatalog
 import com.example.data.model.StudySituation
@@ -51,6 +60,21 @@ class ChispaRepository(
     fun observeMessages(conversationId: Long): Flow<List<MessageEntity>> =
         dao.observeMessages(conversationId)
 
+    fun observeGameSessions(languageCode: String): Flow<List<GameSessionEntity>> =
+        dao.observeGameSessions(languageCode)
+
+    fun observeGrammarTopics(languageCode: String): Flow<List<GrammarTopicEntity>> =
+        dao.observeGrammarTopics(languageCode)
+
+    fun observeGrammarSessions(languageCode: String): Flow<List<GrammarPracticeSessionEntity>> =
+        dao.observeGrammarSessions(languageCode)
+
+    fun observePhrasebook(languageCode: String): Flow<List<PhrasebookEntryEntity>> =
+        dao.observePhrasebook(languageCode)
+
+    fun observeSituationHistory(languageCode: String): Flow<List<SituationHistoryEntity>> =
+        dao.observeSituationHistory(languageCode)
+
     /**
      * Ensures canonical default target language (en-GB) is seeded on first launch.
      */
@@ -59,6 +83,8 @@ class ChispaRepository(
         if (active == null) {
             val defaultCode = SupportedLanguages.DEFAULT_TARGET_CODE
             addOrActivateLanguage(defaultCode, CefrLevel.A1)
+        } else {
+            ensurePracticeSeeds(active.code)
         }
     }
 
@@ -92,6 +118,8 @@ class ChispaRepository(
             )
             seedPlanForLanguage(canonical, cefrLevel)
             seedStarterCardsIfEmpty(canonical)
+            seedGrammarTopicsIfEmpty(canonical)
+            seedPhrasebookIfEmpty(canonical)
         } else {
             val updated = if (rebuildPlan) {
                 existing.copy(cefrLevel = cefrLevel.code, isActive = true)
@@ -103,6 +131,8 @@ class ChispaRepository(
                 seedPlanForLanguage(canonical, CefrLevel.fromCode(updated.cefrLevel))
             }
             seedStarterCardsIfEmpty(canonical)
+            seedGrammarTopicsIfEmpty(canonical)
+            seedPhrasebookIfEmpty(canonical)
         }
     }
 
@@ -230,11 +260,14 @@ class ChispaRepository(
         userText: String,
         source: String,
         situation: StudySituation?,
+        grammarContext: ActiveGrammarVoiceContext? = null,
     ): Pair<Long, TutorReply> {
         val cleanText = userText.trim()
         val convId = conversationId ?: createConversation(
             languageCode = languageCode,
-            title = situation?.title ?: cleanText.take(36).ifBlank { "Chispa Session" },
+            title = situation?.title
+                ?: grammarContext?.let { "Grammar · ${it.topicTitle}" }
+                ?: cleanText.take(36).ifBlank { "Chispa Session" },
             source = source,
             situationId = situation?.id,
         )
@@ -264,6 +297,7 @@ class ChispaRepository(
             roastIntensity = prefs.roastIntensity,
             activeSituation = situation,
             memories = recentMemories,
+            grammarContext = grammarContext,
         )
 
         dao.insertMessage(
@@ -309,8 +343,140 @@ class ChispaRepository(
         }
     }
 
+    suspend fun recordGameCompletion(
+        languageCode: String,
+        gameType: GameType,
+        mode: GameMode,
+        score: Int,
+        maxScore: Int,
+        detailsJson: String = "{}",
+    ): Int {
+        val today = formatUtcDate(System.currentTimeMillis())
+        val lang = dao.getLanguage(languageCode)
+        val level = lang?.cefrLevel ?: "A1"
+        val earnedToday = dao.getDailyGameXp(languageCode, today)
+        val xp = PracticeCatalog.calculateGameXp(score, earnedToday)
+        val entity = GameSessionEntity(
+            studyLanguageCode = languageCode,
+            gameType = gameType.id,
+            mode = mode.id,
+            cefrLevel = level,
+            score = score,
+            maxScore = maxScore,
+            xpAwarded = xp,
+            utcDate = today,
+            detailsJson = detailsJson,
+        )
+        dao.insertGameSession(entity)
+        if (xp > 0) {
+            awardXpAndStreak(languageCode, xp)
+        }
+        if (supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.saveGameSession(entity)
+        }
+        return xp
+    }
+
+    suspend fun recordGrammarPracticeSession(
+        languageCode: String,
+        topicSlug: String,
+        topicTitle: String,
+        cefrLevel: String,
+        score: Int,
+        totalQuestions: Int,
+        answersJson: String = "[]",
+    ) {
+        val now = System.currentTimeMillis()
+        val session = GrammarPracticeSessionEntity(
+            studyLanguageCode = languageCode,
+            topicSlug = topicSlug,
+            topicTitle = topicTitle,
+            cefrLevel = cefrLevel,
+            score = score,
+            totalQuestions = totalQuestions,
+            answersJson = answersJson,
+            createdAt = now,
+        )
+        dao.insertGrammarSession(session)
+
+        val existing = dao.getGrammarTopic(languageCode, topicSlug)
+        val updatedTopic = (existing ?: GrammarTopicEntity(
+            studyLanguageCode = languageCode,
+            slug = topicSlug,
+            title = topicTitle,
+            category = "Grammar",
+            cefrLevel = cefrLevel,
+            summary = "",
+        )).let {
+            it.copy(
+                attemptsCount = it.attemptsCount + totalQuestions,
+                correctCount = it.correctCount + score,
+                completedSessions = it.completedSessions + 1,
+                lastPracticedAt = now,
+            )
+        }
+        dao.upsertGrammarTopic(updatedTopic)
+        awardXpAndStreak(languageCode, 10 + score * 2)
+
+        if (supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.saveGrammarSession(session)
+            supabaseRepository.saveGrammarTopic(updatedTopic)
+        }
+    }
+
+    suspend fun addPhrasebookEntry(
+        languageCode: String,
+        phrase: String,
+        translation: String,
+        category: String,
+        note: String,
+    ) {
+        if (phrase.isBlank()) return
+        val level = dao.getLanguage(languageCode)?.cefrLevel ?: "A1"
+        val entry = PhrasebookEntryEntity(
+            studyLanguageCode = languageCode,
+            phrase = phrase.trim(),
+            translation = translation.trim(),
+            category = category.ifBlank { "Everyday" },
+            note = note.trim(),
+            cefrLevel = level,
+        )
+        dao.insertPhrasebookEntry(entry)
+        if (supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.savePhrasebookEntry(entry)
+        }
+    }
+
+    suspend fun deletePhrasebookEntry(id: Long) {
+        val existing = dao.getAllPhrasebookEntries().firstOrNull { it.id == id }
+        dao.deletePhrasebookEntry(id)
+        if (existing != null && supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.deletePhrasebookEntry(existing.phrase, existing.studyLanguageCode)
+        }
+    }
+
+    suspend fun recordSituationStarted(languageCode: String, situation: StudySituation): Long {
+        val entry = SituationHistoryEntity(
+            studyLanguageCode = languageCode,
+            situationId = situation.id,
+            situationTitle = situation.title,
+            category = situation.category,
+            turnsCount = 1,
+        )
+        val localId = dao.insertSituationHistory(entry)
+        if (supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.saveSituationHistory(entry)
+        }
+        return localId
+    }
+
+    suspend fun ensurePracticeSeeds(languageCode: String) {
+        seedGrammarTopicsIfEmpty(languageCode)
+        seedPhrasebookIfEmpty(languageCode)
+    }
+
     /**
-     * Offline-first bidirectional sync with Supabase when authenticated.
+     * Offline-first bidirectional sync for all 7 tables when authenticated.
      * Merges remote records into Room without deleting local data.
      */
     suspend fun syncWithCloud(): Result<String> {
@@ -320,11 +486,8 @@ class ChispaRepository(
             return Result.failure(IllegalStateException("Entre na sua conta para sincronizar."))
         }
 
-        // 1. Push local languages & pull remote progress
-        val localLanguages = dao.getAllLanguages()
-        for (lang in localLanguages) {
-            remote.saveLanguageProgress(lang)
-        }
+        // 1. Language Progress
+        dao.getAllLanguages().forEach { remote.saveLanguageProgress(it) }
         remote.fetchAllLanguageProgress().onSuccess { rows ->
             for (row in rows) {
                 val local = dao.getLanguage(row.languageCode)
@@ -342,34 +505,30 @@ class ChispaRepository(
                     )
                     seedPlanForLanguage(canonical, CefrLevel.fromCode(row.cefrLevel))
                     seedStarterCardsIfEmpty(canonical)
+                    seedGrammarTopicsIfEmpty(canonical)
+                    seedPhrasebookIfEmpty(canonical)
                 } else {
                     val mergedXp = maxOf(local.xpTotal, row.xpTotal)
                     val mergedStreak = maxOf(local.streakDays, row.streakDays)
                     val mergedDate = listOfNotNull(local.lastActiveDate, row.lastActiveDate).maxOrNull()
                     if (mergedXp != local.xpTotal || mergedStreak != local.streakDays || mergedDate != local.lastActiveDate) {
                         dao.upsertLanguage(
-                            local.copy(
-                                xpTotal = mergedXp,
-                                streakDays = mergedStreak,
-                                lastActiveDate = mergedDate,
-                            ),
+                            local.copy(xpTotal = mergedXp, streakDays = mergedStreak, lastActiveDate = mergedDate),
                         )
                     }
                 }
             }
         }
 
-        // 2. Push local memories & pull remote memories (deduplicated by language + content)
+        // 2. Memories
         val localMemories = dao.getAllMemories()
-        val localKeys = localMemories.map { "${it.studyLanguageCode}::${it.content.trim().lowercase()}" }.toMutableSet()
-        for (mem in localMemories) {
-            remote.saveMemory(mem)
-        }
+        val memKeys = localMemories.map { "${it.studyLanguageCode}::${it.content.trim().lowercase()}" }.toMutableSet()
+        localMemories.forEach { remote.saveMemory(it) }
         var importedMemories = 0
         remote.fetchMemories().onSuccess { rows ->
             for (row in rows) {
                 val key = "${row.studyLanguageCode}::${row.content.trim().lowercase()}"
-                if (localKeys.add(key)) {
+                if (memKeys.add(key)) {
                     dao.insertMemory(
                         TutorMemoryEntity(
                             content = row.content.trim(),
@@ -381,16 +540,138 @@ class ChispaRepository(
                     importedMemories++
                 }
             }
-        }.onFailure { err ->
-            return Result.failure(err)
+        }.onFailure { return Result.failure(it) }
+
+        // 3. Game Sessions
+        val localGames = dao.getAllGameSessions()
+        val gameKeys = localGames.map { "${it.studyLanguageCode}::${it.gameType}::${it.createdAt}" }.toMutableSet()
+        localGames.forEach { remote.saveGameSession(it) }
+        remote.fetchGameSessions().onSuccess { rows ->
+            for (row in rows) {
+                val key = "${row.studyLanguageCode}::${row.gameType}::${row.createdAtEpochMs}"
+                if (gameKeys.add(key)) {
+                    dao.insertGameSession(
+                        GameSessionEntity(
+                            studyLanguageCode = row.studyLanguageCode,
+                            gameType = row.gameType,
+                            mode = row.mode,
+                            cefrLevel = row.cefrLevel,
+                            score = row.score,
+                            maxScore = row.maxScore,
+                            xpAwarded = row.xpAwarded,
+                            utcDate = row.utcDate,
+                            detailsJson = row.detailsJson,
+                            createdAt = row.createdAtEpochMs,
+                        ),
+                    )
+                }
+            }
         }
 
-        val message = if (importedMemories > 0) {
-            "Sincronizado ($importedMemories novas memórias)"
-        } else {
-            "Sincronizado com sucesso"
+        // 4. Grammar Topics & Practice Sessions
+        dao.getAllGrammarTopics().forEach { remote.saveGrammarTopic(it) }
+        remote.fetchGrammarTopics().onSuccess { rows ->
+            for (row in rows) {
+                val local = dao.getGrammarTopic(row.studyLanguageCode, row.slug)
+                if (local == null) {
+                    dao.upsertGrammarTopic(
+                        GrammarTopicEntity(
+                            studyLanguageCode = row.studyLanguageCode,
+                            slug = row.slug,
+                            title = row.title,
+                            category = row.category,
+                            cefrLevel = row.cefrLevel,
+                            summary = row.summary,
+                            attemptsCount = row.attemptsCount,
+                            correctCount = row.correctCount,
+                            completedSessions = row.completedSessions,
+                            lastPracticedAt = row.lastPracticedAtEpochMs,
+                        ),
+                    )
+                } else {
+                    dao.upsertGrammarTopic(
+                        local.copy(
+                            attemptsCount = maxOf(local.attemptsCount, row.attemptsCount),
+                            correctCount = maxOf(local.correctCount, row.correctCount),
+                            completedSessions = maxOf(local.completedSessions, row.completedSessions),
+                            lastPracticedAt = listOfNotNull(local.lastPracticedAt, row.lastPracticedAtEpochMs).maxOrNull(),
+                        ),
+                    )
+                }
+            }
         }
-        return Result.success(message)
+        val localGramSessions = dao.getAllGrammarSessions()
+        val gramKeys = localGramSessions.map { "${it.studyLanguageCode}::${it.topicSlug}::${it.createdAt}" }.toMutableSet()
+        localGramSessions.forEach { remote.saveGrammarSession(it) }
+        remote.fetchGrammarSessions().onSuccess { rows ->
+            for (row in rows) {
+                val key = "${row.studyLanguageCode}::${row.topicSlug}::${row.createdAtEpochMs}"
+                if (gramKeys.add(key)) {
+                    dao.insertGrammarSession(
+                        GrammarPracticeSessionEntity(
+                            studyLanguageCode = row.studyLanguageCode,
+                            topicSlug = row.topicSlug,
+                            topicTitle = row.topicTitle,
+                            cefrLevel = row.cefrLevel,
+                            score = row.score,
+                            totalQuestions = row.totalQuestions,
+                            answersJson = row.answersJson,
+                            createdAt = row.createdAtEpochMs,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 5. Phrasebook Entries
+        val localPhrases = dao.getAllPhrasebookEntries()
+        val phraseKeys = localPhrases.map { "${it.studyLanguageCode}::${it.phrase.trim().lowercase()}" }.toMutableSet()
+        localPhrases.forEach { remote.savePhrasebookEntry(it) }
+        remote.fetchPhrasebookEntries().onSuccess { rows ->
+            for (row in rows) {
+                val key = "${row.studyLanguageCode}::${row.phrase.trim().lowercase()}"
+                if (phraseKeys.add(key)) {
+                    dao.insertPhrasebookEntry(
+                        PhrasebookEntryEntity(
+                            studyLanguageCode = row.studyLanguageCode,
+                            phrase = row.phrase,
+                            translation = row.translation,
+                            category = row.category,
+                            note = row.note,
+                            cefrLevel = row.cefrLevel,
+                            createdAt = row.createdAtEpochMs,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 6. Situation History
+        val localSituations = dao.getAllSituationHistory()
+        val sitKeys = localSituations.map { "${it.studyLanguageCode}::${it.situationId}::${it.startedAt}" }.toMutableSet()
+        localSituations.forEach { remote.saveSituationHistory(it) }
+        remote.fetchSituationHistory().onSuccess { rows ->
+            for (row in rows) {
+                val key = "${row.studyLanguageCode}::${row.situationId}::${row.startedAtEpochMs}"
+                if (sitKeys.add(key)) {
+                    dao.insertSituationHistory(
+                        SituationHistoryEntity(
+                            studyLanguageCode = row.studyLanguageCode,
+                            situationId = row.situationId,
+                            situationTitle = row.situationTitle,
+                            category = row.category,
+                            turnsCount = row.turnsCount,
+                            startedAt = row.startedAtEpochMs,
+                        ),
+                    )
+                }
+            }
+        }
+
+        return Result.success(
+            if (importedMemories > 0) "Tudo sincronizado ($importedMemories novas memórias)"
+            else "Tudo sincronizado com sucesso!",
+        )
     }
 
     suspend fun setNativeLanguage(code: String) = preferencesStore.setNativeLanguage(code)
@@ -479,6 +760,36 @@ class ChispaRepository(
             )
         }
         dao.insertFlashcards(starters)
+    }
+
+    private suspend fun seedGrammarTopicsIfEmpty(languageCode: String) {
+        if (dao.countGrammarTopics(languageCode) > 0) return
+        val topics = PracticeCatalog.grammarTopics(languageCode).map { tpl ->
+            GrammarTopicEntity(
+                studyLanguageCode = languageCode,
+                slug = tpl.slug,
+                title = tpl.title,
+                category = tpl.category,
+                cefrLevel = tpl.cefrLevel.code,
+                summary = tpl.summary,
+            )
+        }
+        dao.insertGrammarTopics(topics)
+    }
+
+    private suspend fun seedPhrasebookIfEmpty(languageCode: String) {
+        if (dao.countPhrasebook(languageCode) > 0) return
+        val entries = PracticeCatalog.starterPhrasebook(languageCode).map { item ->
+            PhrasebookEntryEntity(
+                studyLanguageCode = languageCode,
+                phrase = item.phrase,
+                translation = item.translation,
+                category = item.category,
+                note = item.note,
+                cefrLevel = item.cefrLevel,
+            )
+        }
+        dao.insertPhrasebookEntries(entries)
     }
 
     private fun formatUtcDate(epochMillis: Long): String {

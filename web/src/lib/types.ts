@@ -76,3 +76,47 @@ export interface ChatTurn {
   reply?: TutorReply
   createdAt: number
 }
+
+export type GameType = 'detective' | 'sentence_order' | 'vocabulary_pairs'
+export type GameMode = 'free' | 'review' | 'prepare'
+
+export interface RemoteGameSession {
+  id?: string
+  user_id?: string
+  study_language_code: string
+  game_type: GameType
+  mode: GameMode
+  cefr_level: CefrLevel
+  score: number
+  max_score: number
+  xp_awarded: number
+  utc_date: string
+  details_json: string
+  created_at_epoch_ms: number
+}
+
+export interface DetectiveChallenge {
+  id: string
+  fragments: string[]
+  errorIndex: number
+  options: string[]
+  correctOptionIndex: number
+  explanation: string
+}
+
+export interface SentenceOrderChallenge {
+  id: string
+  clue: string
+  shuffledFragments: string[]
+  canonicalSentence: string
+  acceptedSentences: string[]
+  explanation: string
+}
+
+export interface VocabularyPairItem {
+  id: string
+  term: string
+  meaning: string
+  exampleSentence: string
+  translation: string
+}

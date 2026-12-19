@@ -24,6 +24,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -62,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
+import com.example.data.local.SituationHistoryEntity
 import com.example.data.local.StudyLessonEntity
 import com.example.data.local.UserLanguageEntity
 import com.example.data.model.CefrLevel
@@ -84,15 +87,24 @@ import com.example.ui.theme.SuccessGreenSoft
 fun StudyScreen(
     activeLanguage: UserLanguageEntity?,
     lessons: List<StudyLessonEntity>,
+    situationHistory: List<SituationHistoryEntity>,
     onToggleLesson: (StudyLessonEntity) -> Unit,
     onStartSituation: (StudySituation) -> Unit,
     onCompletePlacement: (Map<String, String>) -> CefrLevel,
+    onOpenGrammar: () -> Unit,
+    onOpenProgress: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val language = SupportedLanguages.byCode(activeLanguage?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE)
     val level = CefrLevel.fromCode(activeLanguage?.cefrLevel ?: "A1")
     val completedCount = lessons.count { it.isCompleted }
     val progressFraction = if (lessons.isEmpty()) 0f else completedCount.toFloat() / lessons.size
+    val practicedIds = remember(situationHistory) {
+        situationHistory.groupingBy { it.situationId }.eachCount()
+    }
+    val categoryCounts = remember {
+        SeedCatalog.SITUATIONS.groupingBy { it.category }.eachCount()
+    }
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -200,7 +212,90 @@ fun StudyScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Quick launchers: Grammar & Phrasebook + Progress Dashboard
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 52.dp)
+                        .testTag("open_grammar_button"),
+                    shape = RoundedCornerShape(16.dp),
+                    color = ChispaWhite,
+                    border = BorderStroke(1.dp, ChispaBorder),
+                    onClick = onOpenGrammar,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                            contentDescription = "Grammar and Phrasebook",
+                            tint = SparkOrangeDark,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column {
+                            Text(
+                                text = "Grammar",
+                                style = MaterialTheme.typography.titleSmall.copy(color = InkPrimary),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Quiz & Phrasebook",
+                                style = MaterialTheme.typography.labelSmall.copy(color = InkMuted),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 52.dp)
+                        .testTag("open_progress_button"),
+                    shape = RoundedCornerShape(16.dp),
+                    color = ChispaWhite,
+                    border = BorderStroke(1.dp, ChispaBorder),
+                    onClick = onOpenProgress,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BarChart,
+                            contentDescription = "Progress Dashboard",
+                            tint = SuccessGreen,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column {
+                            Text(
+                                text = "Progresso",
+                                style = MaterialTheme.typography.titleSmall.copy(color = InkPrimary),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "XP, streak & skills",
+                                style = MaterialTheme.typography.labelSmall.copy(color = InkMuted),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             TabRow(
                 selectedTabIndex = selectedTab,
@@ -303,6 +398,7 @@ fun StudyScreen(
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(SeedCatalog.SITUATION_CATEGORIES, key = { it.first }) { (key, label) ->
                         val active = key == selectedCategory
+                        val count = if (key == "all") SeedCatalog.SITUATIONS.size else (categoryCounts[key] ?: 0)
                         Surface(
                             modifier = Modifier.heightIn(min = 48.dp),
                             shape = RoundedCornerShape(50),
@@ -315,7 +411,7 @@ fun StudyScreen(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             ) {
                                 Text(
-                                    text = label,
+                                    text = "$label ($count)",
                                     style = MaterialTheme.typography.labelLarge.copy(
                                         color = if (active) ChispaWhite else InkPrimary,
                                     ),
@@ -331,13 +427,17 @@ fun StudyScreen(
                     contentPadding = PaddingValues(bottom = 16.dp),
                 ) {
                     items(filteredSituations, key = { it.id }) { sit ->
+                        val timesPracticed = practicedIds[sit.id] ?: 0
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("situation_${sit.id}"),
                             shape = RoundedCornerShape(18.dp),
                             color = ChispaWhite,
-                            border = BorderStroke(1.dp, ChispaBorder),
+                            border = BorderStroke(
+                                1.dp,
+                                if (timesPracticed > 0) SuccessGreen.copy(alpha = 0.45f) else ChispaBorder,
+                            ),
                             onClick = { onStartSituation(sit) },
                         ) {
                             Row(
@@ -347,6 +447,28 @@ fun StudyScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = sit.category.uppercase(),
+                                            style = MaterialTheme.typography.labelSmall.copy(color = SparkOrangeDark),
+                                        )
+                                        if (timesPracticed > 0) {
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = SuccessGreenSoft,
+                                            ) {
+                                                Text(
+                                                    text = "Praticada ${timesPracticed}x",
+                                                    style = MaterialTheme.typography.labelSmall.copy(color = SuccessGreen),
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = sit.title,
                                         style = MaterialTheme.typography.titleMedium.copy(color = InkPrimary),
@@ -358,21 +480,21 @@ fun StudyScreen(
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
-                                        text = "Goal: ${sit.objective}",
-                                        style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
+                                        text = "Meta: ${sit.objective}",
+                                        style = MaterialTheme.typography.bodySmall.copy(color = InkMuted),
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Surface(
                                     shape = RoundedCornerShape(50),
-                                    color = SparkOrangeSoft,
+                                    color = SparkOrange,
                                     modifier = Modifier.size(44.dp),
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
                                             imageVector = Icons.Rounded.PlayArrow,
                                             contentDescription = "Start roleplay",
-                                            tint = SparkOrangeDark,
+                                            tint = ChispaWhite,
                                         )
                                     }
                                 }

@@ -13,10 +13,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.MicNone
 import androidx.compose.material.icons.outlined.School
+import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.Style
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.School
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -53,7 +55,10 @@ import com.example.data.model.RoastIntensity
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.FlashcardsScreen
+import com.example.ui.screens.GamesScreen
+import com.example.ui.screens.GrammarPracticeScreen
 import com.example.ui.screens.OnboardingScreen
+import com.example.ui.screens.ProgressScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StudyScreen
 import com.example.ui.screens.VoiceHomeScreen
@@ -74,10 +79,19 @@ data object SpeakRoute
 data object ChatRoute
 
 @Serializable
+data object GamesRoute
+
+@Serializable
 data object StudyRoute
 
 @Serializable
 data object CardsRoute
+
+@Serializable
+data object GrammarRoute
+
+@Serializable
+data object ProgressRoute
 
 @Serializable
 data object SettingsRoute
@@ -96,6 +110,7 @@ private data class NavTab(
 private val TopTabs = listOf(
     NavTab(SpeakRoute, R.string.nav_speak, Icons.Rounded.Mic, Icons.Outlined.MicNone, "nav_speak"),
     NavTab(ChatRoute, R.string.nav_chat, Icons.Rounded.ChatBubble, Icons.Outlined.ChatBubbleOutline, "nav_chat"),
+    NavTab(GamesRoute, R.string.nav_games, Icons.Rounded.SportsEsports, Icons.Outlined.SportsEsports, "nav_games"),
     NavTab(StudyRoute, R.string.nav_study, Icons.Rounded.School, Icons.Outlined.School, "nav_study"),
     NavTab(CardsRoute, R.string.nav_cards, Icons.Rounded.Style, Icons.Outlined.Style, "nav_cards"),
 )
@@ -113,6 +128,11 @@ fun ChispaApp(viewModel: ChispaViewModel) {
     val selectedChatId by viewModel.selectedChatId.collectAsStateWithLifecycle()
     val chatMessages by viewModel.activeChatMessages.collectAsStateWithLifecycle()
     val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val gameSessions by viewModel.gameSessions.collectAsStateWithLifecycle()
+    val grammarTopics by viewModel.grammarTopics.collectAsStateWithLifecycle()
+    val grammarSessions by viewModel.grammarSessions.collectAsStateWithLifecycle()
+    val phrasebookEntries by viewModel.phrasebookEntries.collectAsStateWithLifecycle()
+    val situationHistory by viewModel.situationHistory.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val isChatSending by viewModel.isChatSending.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
@@ -147,7 +167,9 @@ fun ChispaApp(viewModel: ChispaViewModel) {
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
     val isSettingsRoute = currentDestination?.hasRoute(SettingsRoute::class) == true ||
-        currentDestination?.hasRoute(AuthRoute::class) == true
+        currentDestination?.hasRoute(AuthRoute::class) == true ||
+        currentDestination?.hasRoute(GrammarRoute::class) == true ||
+        currentDestination?.hasRoute(ProgressRoute::class) == true
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(statusBanner) {
@@ -269,6 +291,7 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                             onSpeakText = { text -> viewModel.speakText(text) },
                             onStopSpeaking = viewModel::stopSpeaking,
                             onClearSituation = viewModel::clearActiveSituation,
+                            onClearGrammarContext = viewModel::clearActiveGrammarContext,
                             onClearError = viewModel::clearVoiceError,
                             onCycleRoast = {
                                 val next = RoastIntensity.entries[
@@ -278,6 +301,7 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                             },
                             onSwitchLanguage = { code -> viewModel.switchOrAddLanguage(code) },
                             onSavePhrase = viewModel::savePhraseToFlashcards,
+                            onOpenProgress = { navController.navigate(ProgressRoute) },
                             onOpenSettings = { navController.navigate(SettingsRoute) },
                         )
                     }
@@ -298,16 +322,60 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                         )
                     }
 
+                    composable<GamesRoute> {
+                        GamesScreen(
+                            activeLanguage = activeLanguage,
+                            gameSessions = gameSessions,
+                            onCompleteGame = viewModel::recordGameCompletion,
+                            onSpeakText = { text -> viewModel.speakText(text) },
+                        )
+                    }
+
                     composable<StudyRoute> {
                         StudyScreen(
                             activeLanguage = activeLanguage,
                             lessons = lessons,
+                            situationHistory = situationHistory,
                             onToggleLesson = viewModel::toggleLessonCompleted,
                             onStartSituation = { situation ->
                                 viewModel.startSituationRoleplay(situation)
                                 navigateTop(SpeakRoute)
                             },
                             onCompletePlacement = viewModel::completePlacementTest,
+                            onOpenGrammar = { navController.navigate(GrammarRoute) },
+                            onOpenProgress = { navController.navigate(ProgressRoute) },
+                        )
+                    }
+
+                    composable<GrammarRoute> {
+                        GrammarPracticeScreen(
+                            activeLanguage = activeLanguage,
+                            grammarTopics = grammarTopics,
+                            grammarSessions = grammarSessions,
+                            phrasebookEntries = phrasebookEntries,
+                            onBack = { navController.popBackStack() },
+                            onRecordPractice = viewModel::recordGrammarPractice,
+                            onContinueInVoice = { ctx ->
+                                viewModel.startGrammarVoicePractice(ctx)
+                                navigateTop(SpeakRoute)
+                            },
+                            onAddPhrase = viewModel::addPhrasebookEntry,
+                            onDeletePhrase = viewModel::deletePhrasebookEntry,
+                            onSpeakText = { text -> viewModel.speakText(text) },
+                        )
+                    }
+
+                    composable<ProgressRoute> {
+                        ProgressScreen(
+                            activeLanguage = activeLanguage,
+                            lessons = lessons,
+                            conversations = conversations,
+                            gameSessions = gameSessions,
+                            grammarTopics = grammarTopics,
+                            grammarSessions = grammarSessions,
+                            situationHistory = situationHistory,
+                            memories = memories,
+                            onBack = { navController.popBackStack() },
                         )
                     }
 

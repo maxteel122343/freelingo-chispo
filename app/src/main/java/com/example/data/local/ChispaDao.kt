@@ -22,6 +22,9 @@ interface ChispaDao {
     @Query("SELECT * FROM user_languages WHERE code = :code LIMIT 1")
     suspend fun getLanguage(code: String): UserLanguageEntity?
 
+    @Query("SELECT * FROM user_languages ORDER BY code ASC")
+    suspend fun getAllLanguages(): List<UserLanguageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertLanguage(language: UserLanguageEntity)
 
@@ -107,12 +110,82 @@ interface ChispaDao {
     @Query("SELECT * FROM tutor_memories ORDER BY createdAt DESC")
     suspend fun getAllMemories(): List<TutorMemoryEntity>
 
-    @Query("SELECT * FROM user_languages ORDER BY code ASC")
-    suspend fun getAllLanguages(): List<UserLanguageEntity>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMemory(memory: TutorMemoryEntity): Long
 
     @Query("DELETE FROM tutor_memories WHERE id = :id")
     suspend fun deleteMemory(id: Long)
+
+    // ── Game Sessions ───────────────────────────────────────────────────────
+    @Query("SELECT * FROM game_sessions WHERE studyLanguageCode = :code ORDER BY createdAt DESC")
+    fun observeGameSessions(code: String): Flow<List<GameSessionEntity>>
+
+    @Query("SELECT * FROM game_sessions ORDER BY createdAt DESC")
+    suspend fun getAllGameSessions(): List<GameSessionEntity>
+
+    @Query("SELECT COALESCE(SUM(xpAwarded), 0) FROM game_sessions WHERE studyLanguageCode = :code AND utcDate = :utcDate")
+    suspend fun getDailyGameXp(code: String, utcDate: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertGameSession(session: GameSessionEntity): Long
+
+    // ── Grammar Topics & Practice Sessions ──────────────────────────────────
+    @Query("SELECT * FROM grammar_topics WHERE studyLanguageCode = :code ORDER BY cefrLevel ASC, title ASC")
+    fun observeGrammarTopics(code: String): Flow<List<GrammarTopicEntity>>
+
+    @Query("SELECT * FROM grammar_topics WHERE studyLanguageCode = :code AND slug = :slug LIMIT 1")
+    suspend fun getGrammarTopic(code: String, slug: String): GrammarTopicEntity?
+
+    @Query("SELECT * FROM grammar_topics ORDER BY studyLanguageCode ASC, slug ASC")
+    suspend fun getAllGrammarTopics(): List<GrammarTopicEntity>
+
+    @Query("SELECT COUNT(*) FROM grammar_topics WHERE studyLanguageCode = :code")
+    suspend fun countGrammarTopics(code: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertGrammarTopic(topic: GrammarTopicEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertGrammarTopics(topics: List<GrammarTopicEntity>)
+
+    @Query("SELECT * FROM grammar_practice_sessions WHERE studyLanguageCode = :code ORDER BY createdAt DESC")
+    fun observeGrammarSessions(code: String): Flow<List<GrammarPracticeSessionEntity>>
+
+    @Query("SELECT * FROM grammar_practice_sessions ORDER BY createdAt DESC")
+    suspend fun getAllGrammarSessions(): List<GrammarPracticeSessionEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertGrammarSession(session: GrammarPracticeSessionEntity): Long
+
+    // ── Phrasebook ──────────────────────────────────────────────────────────
+    @Query("SELECT * FROM phrasebook_entries WHERE studyLanguageCode = :code ORDER BY createdAt DESC")
+    fun observePhrasebook(code: String): Flow<List<PhrasebookEntryEntity>>
+
+    @Query("SELECT * FROM phrasebook_entries ORDER BY createdAt DESC")
+    suspend fun getAllPhrasebookEntries(): List<PhrasebookEntryEntity>
+
+    @Query("SELECT COUNT(*) FROM phrasebook_entries WHERE studyLanguageCode = :code")
+    suspend fun countPhrasebook(code: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPhrasebookEntry(entry: PhrasebookEntryEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPhrasebookEntries(entries: List<PhrasebookEntryEntity>)
+
+    @Query("DELETE FROM phrasebook_entries WHERE id = :id")
+    suspend fun deletePhrasebookEntry(id: Long)
+
+    // ── Situation History ───────────────────────────────────────────────────
+    @Query("SELECT * FROM situation_history WHERE studyLanguageCode = :code ORDER BY startedAt DESC")
+    fun observeSituationHistory(code: String): Flow<List<SituationHistoryEntity>>
+
+    @Query("SELECT * FROM situation_history ORDER BY startedAt DESC")
+    suspend fun getAllSituationHistory(): List<SituationHistoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSituationHistory(entry: SituationHistoryEntity): Long
+
+    @Query("UPDATE situation_history SET turnsCount = turnsCount + 1 WHERE id = :id")
+    suspend fun incrementSituationTurns(id: Long)
 }

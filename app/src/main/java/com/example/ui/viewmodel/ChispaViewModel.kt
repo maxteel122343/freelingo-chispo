@@ -10,13 +10,21 @@ import java.io.Closeable
 import com.example.data.local.ChispaDatabase
 import com.example.data.local.ConversationEntity
 import com.example.data.local.FlashcardEntity
+import com.example.data.local.GameSessionEntity
+import com.example.data.local.GrammarPracticeSessionEntity
+import com.example.data.local.GrammarTopicEntity
 import com.example.data.local.MessageEntity
+import com.example.data.local.PhrasebookEntryEntity
 import com.example.data.local.PreferencesStore
+import com.example.data.local.SituationHistoryEntity
 import com.example.data.local.StudyLessonEntity
 import com.example.data.local.TutorMemoryEntity
 import com.example.data.local.UserLanguageEntity
 import com.example.data.local.UserPreferences
+import com.example.data.model.ActiveGrammarVoiceContext
 import com.example.data.model.CefrLevel
+import com.example.data.model.GameMode
+import com.example.data.model.GameType
 import com.example.data.model.MemoryCategory
 import com.example.data.model.RoastIntensity
 import com.example.data.model.StudySituation
@@ -104,6 +112,36 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val memories: StateFlow<List<TutorMemoryEntity>> = repository.memories
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val gameSessions: StateFlow<List<GameSessionEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observeGameSessions(lang.code)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val grammarTopics: StateFlow<List<GrammarTopicEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observeGrammarTopics(lang.code)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val grammarSessions: StateFlow<List<GrammarPracticeSessionEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observeGrammarSessions(lang.code)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val phrasebookEntries: StateFlow<List<PhrasebookEntryEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observePhrasebook(lang.code)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val situationHistory: StateFlow<List<SituationHistoryEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observeSituationHistory(lang.code)
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val _voiceState = MutableStateFlow(VoiceInteractionState())
@@ -318,6 +356,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         continuousRestartJob?.cancel()
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
         val situation = _voiceState.value.activeSituation
+        val grammarContext = _voiceState.value.activeGrammarContext
         val keepLooping = preferences.value.conversationModeEnabled && isVoiceScreenActive
         viewModelScope.launch {
             _voiceState.update {
@@ -334,6 +373,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 userText = clean,
                 source = "voice",
                 situation = situation,
+                grammarContext = grammarContext,
             )
             voiceConversationId = convId
             _voiceState.update {
@@ -356,11 +396,70 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         voiceController.stopSpeaking()
         voiceConversationId = null
         _voiceState.value = VoiceInteractionState(activeSituation = situation)
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            repository.recordSituationStarted(code, situation)
+        }
     }
 
     fun clearActiveSituation() {
         voiceConversationId = null
         _voiceState.update { it.copy(activeSituation = null) }
+    }
+
+    fun startGrammarVoicePractice(context: ActiveGrammarVoiceContext) {
+        voiceController.stopSpeaking()
+        voiceConversationId = null
+        _voiceState.value = VoiceInteractionState(activeGrammarContext = context)
+    }
+
+    fun clearActiveGrammarContext() {
+        voiceConversationId = null
+        _voiceState.update { it.copy(activeGrammarContext = null) }
+    }
+
+    fun recordGameCompletion(
+        gameType: GameType,
+        mode: GameMode,
+        score: Int,
+        maxScore: Int,
+        detailsJson: String,
+    ) {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            val xp = repository.recordGameCompletion(code, gameType, mode, score, maxScore, detailsJson)
+            if (xp > 0) {
+                _statusBanner.value = "${gameType.title}: +$xp XP!"
+            }
+        }
+    }
+
+    fun recordGrammarPractice(
+        topicSlug: String,
+        topicTitle: String,
+        cefrLevel: String,
+        score: Int,
+        totalQuestions: Int,
+    ) {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            repository.recordGrammarPracticeSession(code, topicSlug, topicTitle, cefrLevel, score, totalQuestions)
+            _statusBanner.value = "Grammar salvo: $score/$totalQuestions"
+        }
+    }
+
+    fun addPhrasebookEntry(phrase: String, translation: String, category: String, note: String) {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            repository.addPhrasebookEntry(code, phrase, translation, category, note)
+            _statusBanner.value = "Frase salva no Phrasebook"
+        }
+    }
+
+    fun deletePhrasebookEntry(id: Long) {
+        viewModelScope.launch {
+            repository.deletePhrasebookEntry(id)
+        }
     }
 
     fun speakText(text: String, languageCode: String? = null) {

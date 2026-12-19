@@ -1,6 +1,7 @@
 package com.example.data.ai
 
 import com.example.data.local.TutorMemoryEntity
+import com.example.data.model.ActiveGrammarVoiceContext
 import com.example.data.model.CefrLevel
 import com.example.data.model.GeneratedCardDraft
 import com.example.data.model.RoastIntensity
@@ -28,6 +29,7 @@ interface TutorAiRepository {
         roastIntensity: RoastIntensity,
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
+        grammarContext: ActiveGrammarVoiceContext? = null,
     ): TutorReply
 
     suspend fun generateFlashcards(
@@ -57,6 +59,7 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         roastIntensity: RoastIntensity,
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
+        grammarContext: ActiveGrammarVoiceContext?,
     ): TutorReply {
         // Short natural beat so thinking animations feel responsive.
         delay(450L)
@@ -66,16 +69,16 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         val nativeLabel = SupportedLanguages.nativeName(nativeLanguageCode)
         val wordCount = trimmed.split(Regex("\\s+")).count { it.isNotBlank() }
 
-        val correction = buildCorrection(trimmed, language.name, cefrLevel, wordCount)
-        val roast = buildRoast(roastIntensity, cefrLevel, activeSituation, memories.size, wordCount)
-        val nextChallenge = buildNextChallenge(language.name, nativeLabel, cefrLevel, activeSituation, memories)
+        val correction = buildCorrection(trimmed, language.name, cefrLevel, wordCount, grammarContext)
+        val roast = buildRoast(roastIntensity, cefrLevel, activeSituation, grammarContext, memories.size, wordCount)
+        val nextChallenge = buildNextChallenge(language.name, nativeLabel, cefrLevel, activeSituation, grammarContext, memories)
         val spokenText = "$correction $roast $nextChallenge"
 
         val memorySuggestion = if (wordCount in 1..4) {
             "Practice expanding short answers with one reason or detail (${language.code})."
         } else null
 
-        val xp = (10 + (wordCount.coerceAtMost(20) / 2) + if (activeSituation != null) 5 else 0)
+        val xp = (10 + (wordCount.coerceAtMost(20) / 2) + if (activeSituation != null || grammarContext != null) 5 else 0)
 
         return TutorReply(
             correction = correction,
@@ -167,9 +170,12 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         languageName: String,
         cefrLevel: CefrLevel,
         wordCount: Int,
+        grammarContext: ActiveGrammarVoiceContext?,
     ): String = when {
         wordCount == 0 ->
             "Sample note: I didn't catch any words yet — try giving me one full thought in $languageName."
+        grammarContext != null ->
+            "Sample note (${grammarContext.topicTitle}, $cefrLevel): Good attempt on \"$userText\". Check verb agreement and tense consistency for this topic."
         wordCount <= 3 ->
             "Sample note ($cefrLevel): Clear start with \"$userText\". Try expanding it into a full clause with a verb and a quick reason."
         userText.endsWith("?") ->
@@ -182,10 +188,15 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         intensity: RoastIntensity,
         cefrLevel: CefrLevel,
         situation: StudySituation?,
+        grammarContext: ActiveGrammarVoiceContext?,
         memoryCount: Int,
         wordCount: Int,
     ): String {
-        val sceneTag = if (situation != null) " (${situation.title})" else ""
+        val sceneTag = when {
+            situation != null -> " (${situation.title})"
+            grammarContext != null -> " (${grammarContext.topicTitle})"
+            else -> ""
+        }
         val memoryTag = if (memoryCount > 0) " (I still remember your notes, don't think I forgot.)" else ""
         return when (intensity) {
             RoastIntensity.PLAYFUL -> when {
@@ -209,12 +220,15 @@ class LocalPlaceholderTutorAiRepository : TutorAiRepository {
         nativeLabel: String,
         cefrLevel: CefrLevel,
         situation: StudySituation?,
+        grammarContext: ActiveGrammarVoiceContext?,
         memories: List<TutorMemoryEntity>,
     ): String {
         val topMemory = memories.firstOrNull()?.content
         return when {
             situation != null ->
                 "Next turn (${situation.role}): Stay in character and accomplish this — ${situation.objective}"
+            grammarContext != null ->
+                "Next challenge (${grammarContext.topicTitle}): Say one natural $languageName sentence using this rule correctly — no hesitation!"
             topMemory != null ->
                 "Next challenge ($cefrLevel): Answer again in $languageName with 2 crisp sentences while keeping this goal in mind: \"$topMemory\"."
             cefrLevel.ordinal <= CefrLevel.A2.ordinal ->

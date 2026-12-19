@@ -167,6 +167,7 @@ data class VoiceInteractionState(
     val audioLevel: Float = 0f,
     val errorMessage: String? = null,
     val activeSituation: StudySituation? = null,
+    val activeGrammarContext: ActiveGrammarVoiceContext? = null,
 )
 
 enum class VoicePhase {

@@ -5,15 +5,18 @@ Native Kotlin / Jetpack Compose language tutor paired with a companion Next.js P
 ## Highlights
 
 - **Voice-First Coaching + Modo Conversa Contínua**: Animated Chispa mascot with **Hold to Speak** mode and an optional **Modo Conversa** toggle (persisted in DataStore). When enabled, the mic stays active with a pulsing red indicator and waveform, automatically submits after ~1.8s of silence, reopens after Chispa finishes speaking (TTS), and supports instant barge-in interruption.
-- **20 Target Languages (Isolated Progress)**: Canonical default `en-GB` (with `en-US` and 18 other languages). Each language tracks isolated study plans, lessons, flashcards, conversations, XP, and streaks.
-- **Offline-First + Supabase Auth & Sync**: Room + DataStore remain the local source of truth. When signed in with Supabase Auth (email + password) in **Settings → Conta e Sincronização**, `tutor_memories` and `language_progress` sync automatically without breaking offline mode.
-- **Structured Tutor Feedback**: Every turn returns **Correction**, **Roast**, and **Next Challenge** tuned to CEFR level (`A1`–`C2`) and Roast Intensity (`Playful`, `Spicy`, `Surgical`).
-- **Companion Web PWA (`/web`)**: Next.js 15 App Router PWA sharing the same Supabase tables and Qwen response format, featuring login/sign-up, text chat (via server-side `/api/chat`), basic **Web Speech API** voice input/output + continuous toggle, progress view, and memories management.
+- **Games (Offline-First + 45 XP Daily Cap)**: Play **Error Detective**, **Sentence Order**, and **Vocabulary Pairs** with instant feedback, TTS playback, session history, and XP sync.
+- **Grammar Practice + Phrasebook**: Interactive grammar library with 5-question quizzes (3 MCQ + 2 fill-in-the-blank), **Continuar em voz com Chispa** context handoff, and a personal searchable phrasebook.
+- **50 Everyday Situations + Progress Dashboard**: Enhanced situations list with category counts, practiced badges, and role-play history; plus a dedicated **Progress** dashboard showing streak, daily/total XP, skills bars, recurring errors, and recent activity.
+- **20 Target Languages (Isolated Progress)**: Canonical default `en-GB` (with `en-US` and 18 other languages). Each language tracks isolated study plans, lessons, flashcards, conversations, games, grammar, phrasebook, situations, XP, and streaks.
+- **Offline-First + Supabase Auth & Sync**: Room v2 (with safe `MIGRATION_1_2`) + DataStore remain the local source of truth. When signed in with Supabase Auth (email + password) in **Settings → Conta e Sincronização**, all 7 tables sync bidirectionally without breaking offline mode.
+- **Structured Tutor Feedback**: Every turn returns **Correction**, **Roast**, and **Next Challenge** tuned to CEFR level (`A1`–`C2`) and Roast Intensity (`Playful`, `Spicy`, `Surgical`), plus optional active roleplay or grammar voice context.
+- **Companion Web PWA (`/web`)**: Next.js 15 App Router PWA sharing the same Supabase tables and Qwen response format, featuring login/sign-up, text/voice chat (server-side `/api/chat` + Web Speech API), **Jogos** (all 3 games + daily XP cap), expanded **Progresso** dashboard, and memories management.
 
 ## Secrets & Backend Setup
 
 ### 1. Supabase database schema
-Run `supabase/schema.sql` in your Supabase project's **SQL Editor** to create `tutor_memories` and `language_progress` with **Row Level Security (RLS)** enabled so every user only accesses their own data.
+Run `supabase/schema.sql` in your Supabase project's **SQL Editor** to create all 7 tables with **Row Level Security (RLS)** enabled (`auth.uid() = user_id`): `tutor_memories`, `language_progress`, `game_sessions`, `grammar_topics`, `grammar_practice_sessions`, `phrasebook_entries`, and `situation_history`.
 
 ### 2. Android secrets (AI Studio Secrets panel)
 Open the **Secrets panel in AI Studio** and configure:

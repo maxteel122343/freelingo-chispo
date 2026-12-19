@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import {
   Brain,
   Flame,
+  Gamepad2,
   LogOut,
   MessageSquare,
   Mic,
@@ -15,6 +16,8 @@ import {
   Volume2,
 } from 'lucide-react'
 import type { Session } from '@supabase/supabase-js'
+import { GamesPanel } from '@/components/GamesPanel'
+import { calculateGameXp, DAILY_GAME_XP_CAP } from '@/lib/practiceCatalog'
 import { getSupabaseBrowserClient, isSupabaseConfigured } from '@/lib/supabase'
 import { buildPlaceholderReply } from '@/lib/tutorPrompt'
 import {
@@ -22,8 +25,11 @@ import {
   CefrLevel,
   ChatTurn,
   DEFAULT_TARGET_CODE,
+  GameMode,
+  GameType,
   getLanguageByCode,
   MemoryCategory,
+  RemoteGameSession,
   RemoteLanguageProgress,
   RemoteTutorMemory,
   ROAST_OPTIONS,
@@ -32,7 +38,7 @@ import {
   TutorReply,
 } from '@/lib/types'
 
-type ActiveTab = 'chat' | 'progress' | 'memories' | 'auth'
+type ActiveTab = 'chat' | 'games' | 'progress' | 'memories' | 'auth'
 
 interface WebSpeechRecognitionEvent {
   results: {
@@ -81,6 +87,7 @@ export function ChispaWebApp() {
     },
   ])
   const [memories, setMemories] = useState<RemoteTutorMemory[]>([])
+  const [gameSessions, setGameSessions] = useState<RemoteGameSession[]>([])
   const [newMemory, setNewMemory] = useState('')
   const [newMemoryCategory, setNewMemoryCategory] = useState<MemoryCategory>('RECURRING_ERROR')
 
@@ -124,10 +131,15 @@ export function ChispaWebApp() {
 
   async function loadCloudData(userId: string) {
     if (!supabase) return
-    const [progRes, memRes] = await Promise.all([
+    const [progRes, memRes, gameRes] = await Promise.all([
       supabase.from('language_progress').select('*').eq('user_id', userId),
       supabase
         .from('tutor_memories')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at_epoch_ms', { ascending: false }),
+      supabase
+        .from('game_sessions')
         .select('*')
         .eq('user_id', userId)
         .order('created_at_epoch_ms', { ascending: false }),
@@ -143,6 +155,44 @@ export function ChispaWebApp() {
     }
     if (!memRes.error && memRes.data) {
       setMemories(memRes.data as RemoteTutorMemory[])
+    }
+    if (!gameRes.error && gameRes.data) {
+      setGameSessions(gameRes.data as RemoteGameSession[])
+    }
+  }
+
+  async function handleGameComplete(
+    gameType: GameType,
+    mode: GameMode,
+    score: number,
+    maxScore: number
+  ) {
+    const today = new Date().toISOString().slice(0, 10)
+    const earnedToday = gameSessions
+      .filter((s) => s.study_language_code === targetLang && s.utc_date === today)
+      .reduce((sum, s) => sum + s.xp_awarded, 0)
+    const xp = calculateGameXp(score, earnedToday)
+    const record: RemoteGameSession = {
+      user_id: session?.user.id,
+      study_language_code: targetLang,
+      game_type: gameType,
+      mode,
+      cefr_level: cefrLevel,
+      score,
+      max_score: maxScore,
+      xp_awarded: xp,
+      utc_date: today,
+      details_json: JSON.stringify({ game: gameType }),
+      created_at_epoch_ms: Date.now(),
+    }
+    setGameSessions((prev) => [record, ...prev])
+    if (xp > 0) {
+      void awardXp(xp)
+    }
+    if (supabase && session) {
+      await supabase.from('game_sessions').upsert(record, {
+        onConflict: 'user_id,study_language_code,game_type,created_at_epoch_ms',
+      })
     }
   }
 
@@ -383,6 +433,7 @@ export function ChispaWebApp() {
           {(
             [
               ['chat', 'Chat', MessageSquare],
+              ['games', 'Jogos', Gamepad2],
               ['progress', 'Progresso', TrendingUp],
               ['memories', 'Memórias', Brain],
               ['auth', session ? 'Conta' : 'Entrar', User],
@@ -584,38 +635,120 @@ export function ChispaWebApp() {
           </div>
         )}
 
-        {tab === 'progress' && (
-          <section className="space-y-3 rounded-2xl border border-[#EADFCE] bg-white p-5">
-            <h2 className="text-lg font-bold text-gray-900">Progresso por idioma</h2>
-            <p className="text-xs text-gray-500">
-              {session
-                ? `Sincronizado com ${session.user.email} via Supabase.`
-                : 'Modo local — entre na sua conta para sincronizar com o app Android.'}
-            </p>
-            <div className="space-y-2">
-              {progressList.map((item) => {
-                const meta = getLanguageByCode(item.language_code)
-                return (
-                  <div
-                    key={item.language_code}
-                    className="flex items-center justify-between rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-4 py-3"
-                  >
-                    <div>
-                      <p className="font-semibold text-gray-900">
-                        {meta.flagEmoji} {meta.name}
-                      </p>
-                      <p className="text-xs text-gray-600">CEFR {item.cefr_level}</p>
-                    </div>
-                    <div className="text-right">
-                      <p className="font-bold text-orange-700">{item.xp_total} XP</p>
-                      <p className="text-xs text-gray-600">{item.streak_days}d streak</p>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          </section>
+        {tab === 'games' && (
+          <GamesPanel
+            targetLang={targetLang}
+            cefrLevel={cefrLevel}
+            sessions={gameSessions.filter((s) => s.study_language_code === targetLang)}
+            onComplete={(type, mode, score, max) => void handleGameComplete(type, mode, score, max)}
+            onSpeak={speakText}
+          />
         )}
+
+        {tab === 'progress' && (() => {
+          const today = new Date().toISOString().slice(0, 10)
+          const langGames = gameSessions.filter((s) => s.study_language_code === targetLang)
+          const todayGameXp = langGames
+            .filter((s) => s.utc_date === today)
+            .reduce((sum, s) => sum + s.xp_awarded, 0)
+          const totalGameScore = langGames.reduce((sum, s) => sum + s.score, 0)
+          const totalGameMax = Math.max(1, langGames.reduce((sum, s) => sum + s.max_score, 0))
+          const gamesAccPct = langGames.length === 0 ? 0 : Math.round((totalGameScore / totalGameMax) * 100)
+          const speakingPct = Math.min(100, turns.filter((t) => t.role === 'user').length * 10)
+          const recurring = memories.filter((m) => m.category === 'RECURRING_ERROR')
+          return (
+            <section className="space-y-4">
+              <div className="grid grid-cols-3 gap-3">
+                <div className="rounded-2xl border border-[#EADFCE] bg-white p-4">
+                  <p className="text-[11px] font-semibold text-gray-500">Streak</p>
+                  <p className="mt-1 text-2xl font-bold text-gray-900">{activeProgress?.streak_days ?? 0}</p>
+                  <p className="text-[11px] text-orange-700">dias seguidos</p>
+                </div>
+                <div className="rounded-2xl border border-[#EADFCE] bg-white p-4">
+                  <p className="text-[11px] font-semibold text-gray-500">Jogos hoje</p>
+                  <p className="mt-1 text-2xl font-bold text-gray-900">{todayGameXp}</p>
+                  <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-orange-100">
+                    <div
+                      className="h-full bg-orange-500"
+                      style={{ width: `${Math.min(100, Math.round((todayGameXp / DAILY_GAME_XP_CAP) * 100))}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-[#EADFCE] bg-white p-4">
+                  <p className="text-[11px] font-semibold text-gray-500">Total XP</p>
+                  <p className="mt-1 text-2xl font-bold text-gray-900">{activeProgress?.xp_total ?? 0}</p>
+                  <p className="text-[11px] text-orange-700">CEFR {cefrLevel}</p>
+                </div>
+              </div>
+
+              <div className="space-y-3 rounded-2xl border border-[#EADFCE] bg-white p-5">
+                <h2 className="text-base font-bold text-gray-900">Skills Progress</h2>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs font-semibold">
+                    <span>Conversação</span>
+                    <span>{speakingPct}%</span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-orange-100">
+                    <div className="h-full bg-orange-500" style={{ width: `${speakingPct}%` }} />
+                  </div>
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs font-semibold">
+                    <span>Precisão nos Jogos ({langGames.length} partidas)</span>
+                    <span>{gamesAccPct}%</span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-orange-100">
+                    <div className="h-full bg-orange-500" style={{ width: `${gamesAccPct}%` }} />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3 rounded-2xl border border-[#EADFCE] bg-white p-5">
+                <h2 className="text-base font-bold text-gray-900">Progresso por idioma</h2>
+                <p className="text-xs text-gray-500">
+                  {session
+                    ? `Sincronizado com ${session.user.email} via Supabase.`
+                    : 'Modo local — entre na sua conta para sincronizar com o app Android.'}
+                </p>
+                <div className="space-y-2">
+                  {progressList.map((item) => {
+                    const meta = getLanguageByCode(item.language_code)
+                    return (
+                      <div
+                        key={item.language_code}
+                        className="flex items-center justify-between rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-4 py-3"
+                      >
+                        <div>
+                          <p className="font-semibold text-gray-900">
+                            {meta.flagEmoji} {meta.name}
+                          </p>
+                          <p className="text-xs text-gray-600">CEFR {item.cefr_level}</p>
+                        </div>
+                        <div className="text-right">
+                          <p className="font-bold text-orange-700">{item.xp_total} XP</p>
+                          <p className="text-xs text-gray-600">{item.streak_days}d streak</p>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {recurring.length > 0 && (
+                <div className="space-y-2 rounded-2xl border border-[#EADFCE] bg-white p-5">
+                  <h2 className="text-base font-bold text-gray-900">Erros recorrentes</h2>
+                  <ul className="space-y-1.5 text-sm text-gray-800">
+                    {recurring.slice(0, 5).map((m, i) => (
+                      <li key={`${m.content}-${i}`} className="rounded-lg bg-[#FFF8F1] px-3 py-2 text-xs">
+                        • {m.content}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
+          )
+        })()}
 
         {tab === 'memories' && (
           <section className="space-y-4 rounded-2xl border border-[#EADFCE] bg-white p-5">

@@ -2,6 +2,11 @@ package com.example.data.remote
 
 import android.util.Log
 import com.example.BuildConfig
+import com.example.data.local.GameSessionEntity
+import com.example.data.local.GrammarPracticeSessionEntity
+import com.example.data.local.GrammarTopicEntity
+import com.example.data.local.PhrasebookEntryEntity
+import com.example.data.local.SituationHistoryEntity
 import com.example.data.local.TutorMemoryEntity
 import com.example.data.local.UserLanguageEntity
 import io.github.jan.supabase.SupabaseClient
@@ -38,14 +43,9 @@ sealed interface AuthUiState {
 }
 
 /**
- * Real Supabase Auth + Postgrest repository for optional cloud sync.
- *
- * Security & offline-first rules:
- * - Reads `SUPABASE_URL` and `SUPABASE_ANON_KEY` from `BuildConfig` (injected from AI Studio
- *   Secrets panel / `.env`). NEVER ship a `service_role` key in the Android app.
- * - All Postgrest reads/writes are scoped to `user_id = currentUser.id`, matching the
- *   RLS policies defined in `supabase/schema.sql`.
- * - Room remains the primary offline source of truth; cloud errors never break local usage.
+ * Full Supabase Auth + Postgrest repository for all Chispa synced entities.
+ * All operations are strictly scoped to `user_id = currentUser.id` matching RLS
+ * policies in `supabase/schema.sql`. Room stays the primary offline source of truth.
  */
 class SupabaseRepository(
     private val supabaseUrl: String = BuildConfig.SUPABASE_URL,
@@ -77,15 +77,12 @@ class SupabaseRepository(
                     _authState.value = when (status) {
                         is SessionStatus.Authenticated -> {
                             val user = status.session.user
-                            if (user != null) {
-                                AuthUiState.SignedIn(AuthUser(id = user.id, email = user.email))
-                            } else {
-                                AuthUiState.SignedOut
-                            }
+                            if (user != null) AuthUiState.SignedIn(AuthUser(user.id, user.email))
+                            else AuthUiState.SignedOut
                         }
-                        is SessionStatus.NotAuthenticated -> AuthUiState.SignedOut
-                        is SessionStatus.Initializing -> AuthUiState.Loading
+                        is SessionStatus.NotAuthenticated,
                         is SessionStatus.RefreshFailure -> AuthUiState.SignedOut
+                        is SessionStatus.Initializing -> AuthUiState.Loading
                     }
                 }
             } catch (ce: CancellationException) {
@@ -112,6 +109,7 @@ class SupabaseRepository(
 
     fun currentUserId(): String? = (authState.value as? AuthUiState.SignedIn)?.user?.id
 
+    // ── Auth ────────────────────────────────────────────────────────────────
     suspend fun signInWithEmail(email: String, password: String): Result<AuthUser> =
         withContext(Dispatchers.IO) {
             val client = getOrCreateClient()
@@ -129,13 +127,12 @@ class SupabaseRepository(
                 }
                 val user = client.auth.currentUserOrNull()
                     ?: return@withContext Result.failure(IllegalStateException("Não foi possível carregar o usuário."))
-                val authUser = AuthUser(id = user.id, email = user.email)
-                _authState.value = AuthUiState.SignedIn(authUser)
-                Result.success(authUser)
+                AuthUser(user.id, user.email).also {
+                    _authState.value = AuthUiState.SignedIn(it)
+                }.let { Result.success(it) }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (ex: Exception) {
-                Log.w(TAG, "Supabase signIn failed (${ex::class.simpleName}).")
                 Result.failure(Exception(friendlyAuthError(ex.message, isSignUp = false)))
             }
         }
@@ -145,11 +142,10 @@ class SupabaseRepository(
             val client = getOrCreateClient()
                 ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
             val cleanEmail = email.trim()
-            if (cleanEmail.isEmpty() || !cleanEmail.contains("@")) {
-                return@withContext Result.failure(IllegalArgumentException("Informe um e-mail válido."))
-            }
-            if (password.length < 6) {
-                return@withContext Result.failure(IllegalArgumentException("A senha deve ter pelo menos 6 caracteres."))
+            if (!cleanEmail.contains("@") || password.length < 6) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("Informe um e-mail válido e senha com ao menos 6 caracteres."),
+                )
             }
             try {
                 client.auth.signUpWith(Email) {
@@ -158,17 +154,15 @@ class SupabaseRepository(
                 }
                 val user = client.auth.currentUserOrNull()
                 if (user != null) {
-                    val authUser = AuthUser(id = user.id, email = user.email)
-                    _authState.value = AuthUiState.SignedIn(authUser)
-                    Result.success(authUser)
+                    AuthUser(user.id, user.email).also {
+                        _authState.value = AuthUiState.SignedIn(it)
+                    }.let { Result.success(it) }
                 } else {
-                    // Email confirmation may be enabled in the Supabase dashboard.
                     Result.success(null)
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (ex: Exception) {
-                Log.w(TAG, "Supabase signUp failed (${ex::class.simpleName}).")
                 Result.failure(Exception(friendlyAuthError(ex.message, isSignUp = true)))
             }
         }
@@ -182,48 +176,26 @@ class SupabaseRepository(
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: Exception) {
-            Log.w(TAG, "Supabase signOut failed (${ex::class.simpleName}).")
             Result.failure(ex)
         }
     }
 
-    suspend fun saveMemory(memory: TutorMemoryEntity): Result<Unit> = withContext(Dispatchers.IO) {
-        val client = getOrCreateClient()
-            ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
-        val userId = currentUserId()
-            ?: return@withContext Result.failure(IllegalStateException("Faça login para sincronizar memórias."))
-
-        try {
-            val payload = RemoteTutorMemory(
+    // ── Memories ────────────────────────────────────────────────────────────
+    suspend fun saveMemory(memory: TutorMemoryEntity): Result<Unit> = guardedWrite { client, userId ->
+        client.from(TABLE_TUTOR_MEMORIES).upsert(
+            RemoteTutorMemory(
                 userId = userId,
                 localId = memory.id,
                 content = memory.content.trim(),
                 category = memory.category,
                 studyLanguageCode = memory.studyLanguageCode,
                 createdAtEpochMs = memory.createdAt,
-            )
-            client.from(TABLE_TUTOR_MEMORIES).upsert(payload) {
-                onConflict = "user_id,study_language_code,content"
-            }
-            Result.success(Unit)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (ex: Exception) {
-            Log.w(TAG, "Supabase saveMemory failed (${ex::class.simpleName}).")
-            Result.failure(ex)
-        }
+            ),
+        ) { onConflict = "user_id,study_language_code,content" }
     }
 
-    suspend fun deleteMemoryByContent(
-        content: String,
-        studyLanguageCode: String,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        val client = getOrCreateClient()
-            ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
-        val userId = currentUserId()
-            ?: return@withContext Result.failure(IllegalStateException("Usuário não autenticado."))
-
-        try {
+    suspend fun deleteMemoryByContent(content: String, studyLanguageCode: String): Result<Unit> =
+        guardedWrite { client, userId ->
             client.from(TABLE_TUTOR_MEMORIES).delete {
                 filter {
                     eq("user_id", userId)
@@ -231,47 +203,17 @@ class SupabaseRepository(
                     eq("content", content)
                 }
             }
-            Result.success(Unit)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (ex: Exception) {
-            Log.w(TAG, "Supabase deleteMemory failed (${ex::class.simpleName}).")
-            Result.failure(ex)
         }
+
+    suspend fun fetchMemories(): Result<List<RemoteTutorMemory>> = guardedRead { client, userId ->
+        client.from(TABLE_TUTOR_MEMORIES).select { filter { eq("user_id", userId) } }.decodeList()
     }
 
-    suspend fun fetchMemories(): Result<List<RemoteTutorMemory>> = withContext(Dispatchers.IO) {
-        val client = getOrCreateClient()
-            ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
-        val userId = currentUserId()
-            ?: return@withContext Result.failure(IllegalStateException("Usuário não autenticado."))
-
-        try {
-            val rows = client.from(TABLE_TUTOR_MEMORIES)
-                .select {
-                    filter {
-                        eq("user_id", userId)
-                    }
-                }
-                .decodeList<RemoteTutorMemory>()
-            Result.success(rows)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (ex: Exception) {
-            Log.w(TAG, "Supabase fetchMemories failed (${ex::class.simpleName}).")
-            Result.failure(ex)
-        }
-    }
-
+    // ── Language Progress ───────────────────────────────────────────────────
     suspend fun saveLanguageProgress(language: UserLanguageEntity): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            val client = getOrCreateClient()
-                ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
-            val userId = currentUserId()
-                ?: return@withContext Result.failure(IllegalStateException("Usuário não autenticado."))
-
-            try {
-                val payload = RemoteLanguageProgress(
+        guardedWrite { client, userId ->
+            client.from(TABLE_LANGUAGE_PROGRESS).upsert(
+                RemoteLanguageProgress(
                     userId = userId,
                     languageCode = language.code,
                     cefrLevel = language.cefrLevel,
@@ -279,67 +221,175 @@ class SupabaseRepository(
                     streakDays = language.streakDays,
                     lastActiveDate = language.lastActiveDate,
                     updatedAtEpochMs = System.currentTimeMillis(),
-                )
-                client.from(TABLE_LANGUAGE_PROGRESS).upsert(payload) {
-                    onConflict = "user_id,language_code"
-                }
-                Result.success(Unit)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (ex: Exception) {
-                Log.w(TAG, "Supabase saveLanguageProgress failed (${ex::class.simpleName}).")
-                Result.failure(ex)
-            }
+                ),
+            ) { onConflict = "user_id,language_code" }
         }
 
     suspend fun fetchAllLanguageProgress(): Result<List<RemoteLanguageProgress>> =
-        withContext(Dispatchers.IO) {
-            val client = getOrCreateClient()
-                ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
-            val userId = currentUserId()
-                ?: return@withContext Result.failure(IllegalStateException("Usuário não autenticado."))
+        guardedRead { client, userId ->
+            client.from(TABLE_LANGUAGE_PROGRESS).select { filter { eq("user_id", userId) } }.decodeList()
+        }
 
-            try {
-                val rows = client.from(TABLE_LANGUAGE_PROGRESS)
-                    .select {
-                        filter {
-                            eq("user_id", userId)
-                        }
-                    }
-                    .decodeList<RemoteLanguageProgress>()
-                Result.success(rows)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (ex: Exception) {
-                Log.w(TAG, "Supabase fetchAllLanguageProgress failed (${ex::class.simpleName}).")
-                Result.failure(ex)
+    // ── Game Sessions ───────────────────────────────────────────────────────
+    suspend fun saveGameSession(session: GameSessionEntity): Result<Unit> =
+        guardedWrite { client, userId ->
+            client.from(TABLE_GAME_SESSIONS).upsert(
+                RemoteGameSession(
+                    userId = userId,
+                    studyLanguageCode = session.studyLanguageCode,
+                    gameType = session.gameType,
+                    mode = session.mode,
+                    cefrLevel = session.cefrLevel,
+                    score = session.score,
+                    maxScore = session.maxScore,
+                    xpAwarded = session.xpAwarded,
+                    utcDate = session.utcDate,
+                    detailsJson = session.detailsJson,
+                    createdAtEpochMs = session.createdAt,
+                ),
+            ) { onConflict = "user_id,study_language_code,game_type,created_at_epoch_ms" }
+        }
+
+    suspend fun fetchGameSessions(): Result<List<RemoteGameSession>> =
+        guardedRead { client, userId ->
+            client.from(TABLE_GAME_SESSIONS).select { filter { eq("user_id", userId) } }.decodeList()
+        }
+
+    // ── Grammar Topics & Practice Sessions ──────────────────────────────────
+    suspend fun saveGrammarTopic(topic: GrammarTopicEntity): Result<Unit> =
+        guardedWrite { client, userId ->
+            client.from(TABLE_GRAMMAR_TOPICS).upsert(
+                RemoteGrammarTopic(
+                    userId = userId,
+                    studyLanguageCode = topic.studyLanguageCode,
+                    slug = topic.slug,
+                    title = topic.title,
+                    category = topic.category,
+                    cefrLevel = topic.cefrLevel,
+                    summary = topic.summary,
+                    attemptsCount = topic.attemptsCount,
+                    correctCount = topic.correctCount,
+                    completedSessions = topic.completedSessions,
+                    lastPracticedAtEpochMs = topic.lastPracticedAt,
+                ),
+            ) { onConflict = "user_id,study_language_code,slug" }
+        }
+
+    suspend fun fetchGrammarTopics(): Result<List<RemoteGrammarTopic>> =
+        guardedRead { client, userId ->
+            client.from(TABLE_GRAMMAR_TOPICS).select { filter { eq("user_id", userId) } }.decodeList()
+        }
+
+    suspend fun saveGrammarSession(session: GrammarPracticeSessionEntity): Result<Unit> =
+        guardedWrite { client, userId ->
+            client.from(TABLE_GRAMMAR_SESSIONS).upsert(
+                RemoteGrammarPracticeSession(
+                    userId = userId,
+                    studyLanguageCode = session.studyLanguageCode,
+                    topicSlug = session.topicSlug,
+                    topicTitle = session.topicTitle,
+                    cefrLevel = session.cefrLevel,
+                    score = session.score,
+                    totalQuestions = session.totalQuestions,
+                    answersJson = session.answersJson,
+                    createdAtEpochMs = session.createdAt,
+                ),
+            ) { onConflict = "user_id,study_language_code,topic_slug,created_at_epoch_ms" }
+        }
+
+    suspend fun fetchGrammarSessions(): Result<List<RemoteGrammarPracticeSession>> =
+        guardedRead { client, userId ->
+            client.from(TABLE_GRAMMAR_SESSIONS).select { filter { eq("user_id", userId) } }.decodeList()
+        }
+
+    // ── Phrasebook ──────────────────────────────────────────────────────────
+    suspend fun savePhrasebookEntry(entry: PhrasebookEntryEntity): Result<Unit> =
+        guardedWrite { client, userId ->
+            client.from(TABLE_PHRASEBOOK).upsert(
+                RemotePhrasebookEntry(
+                    userId = userId,
+                    studyLanguageCode = entry.studyLanguageCode,
+                    phrase = entry.phrase.trim(),
+                    translation = entry.translation.trim(),
+                    category = entry.category,
+                    note = entry.note.trim(),
+                    cefrLevel = entry.cefrLevel,
+                    createdAtEpochMs = entry.createdAt,
+                ),
+            ) { onConflict = "user_id,study_language_code,phrase" }
+        }
+
+    suspend fun deletePhrasebookEntry(phrase: String, studyLanguageCode: String): Result<Unit> =
+        guardedWrite { client, userId ->
+            client.from(TABLE_PHRASEBOOK).delete {
+                filter {
+                    eq("user_id", userId)
+                    eq("study_language_code", studyLanguageCode)
+                    eq("phrase", phrase)
+                }
             }
         }
 
-    suspend fun fetchLanguageProgress(languageCode: String): Result<RemoteLanguageProgress?> =
-        withContext(Dispatchers.IO) {
-            val client = getOrCreateClient()
-                ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
-            val userId = currentUserId()
-                ?: return@withContext Result.failure(IllegalStateException("Usuário não autenticado."))
-
-            try {
-                val row = client.from(TABLE_LANGUAGE_PROGRESS)
-                    .select {
-                        filter {
-                            eq("user_id", userId)
-                            eq("language_code", languageCode)
-                        }
-                    }
-                    .decodeSingleOrNull<RemoteLanguageProgress>()
-                Result.success(row)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (ex: Exception) {
-                Log.w(TAG, "Supabase fetchLanguageProgress failed (${ex::class.simpleName}).")
-                Result.failure(ex)
-            }
+    suspend fun fetchPhrasebookEntries(): Result<List<RemotePhrasebookEntry>> =
+        guardedRead { client, userId ->
+            client.from(TABLE_PHRASEBOOK).select { filter { eq("user_id", userId) } }.decodeList()
         }
+
+    // ── Situation History ───────────────────────────────────────────────────
+    suspend fun saveSituationHistory(entry: SituationHistoryEntity): Result<Unit> =
+        guardedWrite { client, userId ->
+            client.from(TABLE_SITUATION_HISTORY).upsert(
+                RemoteSituationHistory(
+                    userId = userId,
+                    studyLanguageCode = entry.studyLanguageCode,
+                    situationId = entry.situationId,
+                    situationTitle = entry.situationTitle,
+                    category = entry.category,
+                    turnsCount = entry.turnsCount,
+                    startedAtEpochMs = entry.startedAt,
+                ),
+            ) { onConflict = "user_id,study_language_code,situation_id,started_at_epoch_ms" }
+        }
+
+    suspend fun fetchSituationHistory(): Result<List<RemoteSituationHistory>> =
+        guardedRead { client, userId ->
+            client.from(TABLE_SITUATION_HISTORY).select { filter { eq("user_id", userId) } }.decodeList()
+        }
+
+    private suspend fun guardedWrite(
+        block: suspend (SupabaseClient, String) -> Unit,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val client = getOrCreateClient()
+            ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        val userId = currentUserId()
+            ?: return@withContext Result.failure(IllegalStateException("Usuário não autenticado."))
+        try {
+            block(client, userId)
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ex: Exception) {
+            Log.w(TAG, "Supabase write failed (${ex::class.simpleName}).")
+            Result.failure(ex)
+        }
+    }
+
+    private suspend fun <T> guardedRead(
+        block: suspend (SupabaseClient, String) -> T,
+    ): Result<T> = withContext(Dispatchers.IO) {
+        val client = getOrCreateClient()
+            ?: return@withContext Result.failure(IllegalStateException("Supabase não configurado."))
+        val userId = currentUserId()
+            ?: return@withContext Result.failure(IllegalStateException("Usuário não autenticado."))
+        try {
+            Result.success(block(client, userId))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ex: Exception) {
+            Log.w(TAG, "Supabase read failed (${ex::class.simpleName}).")
+            Result.failure(ex)
+        }
+    }
 
     suspend fun close() {
         scope.cancel()
@@ -352,6 +402,11 @@ class SupabaseRepository(
 
         const val TABLE_TUTOR_MEMORIES = "tutor_memories"
         const val TABLE_LANGUAGE_PROGRESS = "language_progress"
+        const val TABLE_GAME_SESSIONS = "game_sessions"
+        const val TABLE_GRAMMAR_TOPICS = "grammar_topics"
+        const val TABLE_GRAMMAR_SESSIONS = "grammar_practice_sessions"
+        const val TABLE_PHRASEBOOK = "phrasebook_entries"
+        const val TABLE_SITUATION_HISTORY = "situation_history"
 
         private const val PLACEHOLDER_URL = "SUPABASE_URL_DEFAULT_VALUE"
         private const val PLACEHOLDER_ANON_KEY = "SUPABASE_ANON_KEY_DEFAULT_VALUE"
@@ -372,16 +427,12 @@ class SupabaseRepository(
         private fun friendlyAuthError(raw: String?, isSignUp: Boolean): String {
             val lower = raw.orEmpty().lowercase()
             return when {
-                "invalid login" in lower || "invalid credentials" in lower ->
-                    "E-mail ou senha incorretos."
-                "already registered" in lower || "user already exists" in lower ->
-                    "Este e-mail já está cadastrado. Tente entrar."
-                "network" in lower || "timeout" in lower || "unable to resolve" in lower ->
-                    "Sem conexão com o servidor. Você pode continuar offline."
-                "email not confirmed" in lower ->
-                    "Confirme seu e-mail antes de entrar."
-                isSignUp -> "Não foi possível criar a conta. Verifique seus dados."
-                else -> "Não foi possível entrar agora. Tente novamente ou continue offline."
+                "invalid login" in lower || "invalid credentials" in lower -> "E-mail ou senha incorretos."
+                "already registered" in lower || "user already exists" in lower -> "Este e-mail já está cadastrado."
+                "network" in lower || "timeout" in lower || "unable to resolve" in lower -> "Sem conexão. Continue offline."
+                "email not confirmed" in lower -> "Confirme seu e-mail antes de entrar."
+                isSignUp -> "Não foi possível criar a conta."
+                else -> "Não foi possível entrar agora."
             }
         }
     }
@@ -406,4 +457,70 @@ data class RemoteLanguageProgress(
     @SerialName("streak_days") val streakDays: Int,
     @SerialName("last_active_date") val lastActiveDate: String? = null,
     @SerialName("updated_at_epoch_ms") val updatedAtEpochMs: Long,
+)
+
+@Serializable
+data class RemoteGameSession(
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("study_language_code") val studyLanguageCode: String,
+    @SerialName("game_type") val gameType: String,
+    val mode: String,
+    @SerialName("cefr_level") val cefrLevel: String,
+    val score: Int,
+    @SerialName("max_score") val maxScore: Int,
+    @SerialName("xp_awarded") val xpAwarded: Int,
+    @SerialName("utc_date") val utcDate: String,
+    @SerialName("details_json") val detailsJson: String,
+    @SerialName("created_at_epoch_ms") val createdAtEpochMs: Long,
+)
+
+@Serializable
+data class RemoteGrammarTopic(
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("study_language_code") val studyLanguageCode: String,
+    val slug: String,
+    val title: String,
+    val category: String,
+    @SerialName("cefr_level") val cefrLevel: String,
+    val summary: String,
+    @SerialName("attempts_count") val attemptsCount: Int,
+    @SerialName("correct_count") val correctCount: Int,
+    @SerialName("completed_sessions") val completedSessions: Int,
+    @SerialName("last_practiced_at_epoch_ms") val lastPracticedAtEpochMs: Long? = null,
+)
+
+@Serializable
+data class RemoteGrammarPracticeSession(
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("study_language_code") val studyLanguageCode: String,
+    @SerialName("topic_slug") val topicSlug: String,
+    @SerialName("topic_title") val topicTitle: String,
+    @SerialName("cefr_level") val cefrLevel: String,
+    val score: Int,
+    @SerialName("total_questions") val totalQuestions: Int,
+    @SerialName("answers_json") val answersJson: String,
+    @SerialName("created_at_epoch_ms") val createdAtEpochMs: Long,
+)
+
+@Serializable
+data class RemotePhrasebookEntry(
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("study_language_code") val studyLanguageCode: String,
+    val phrase: String,
+    val translation: String,
+    val category: String,
+    val note: String,
+    @SerialName("cefr_level") val cefrLevel: String,
+    @SerialName("created_at_epoch_ms") val createdAtEpochMs: Long,
+)
+
+@Serializable
+data class RemoteSituationHistory(
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("study_language_code") val studyLanguageCode: String,
+    @SerialName("situation_id") val situationId: String,
+    @SerialName("situation_title") val situationTitle: String,
+    val category: String,
+    @SerialName("turns_count") val turnsCount: Int,
+    @SerialName("started_at_epoch_ms") val startedAtEpochMs: Long,
 )

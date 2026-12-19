@@ -34,6 +34,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Keyboard
@@ -112,10 +113,12 @@ fun VoiceHomeScreen(
     onSpeakText: (String) -> Unit,
     onStopSpeaking: () -> Unit,
     onClearSituation: () -> Unit,
+    onClearGrammarContext: () -> Unit,
     onClearError: () -> Unit,
     onCycleRoast: () -> Unit,
     onSwitchLanguage: (String) -> Unit,
     onSavePhrase: (word: String, example: String) -> Unit,
+    onOpenProgress: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -208,9 +211,19 @@ fun VoiceHomeScreen(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     RoastPillChip(intensity = roastIntensity, onClick = onCycleRoast)
+                    IconButton(
+                        onClick = onOpenProgress,
+                        modifier = Modifier.testTag("home_progress_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BarChart,
+                            contentDescription = "Open progress dashboard",
+                            tint = SparkOrangeDark,
+                        )
+                    }
                     IconButton(
                         onClick = onOpenSettings,
                         modifier = Modifier.testTag("home_settings_button"),
@@ -258,6 +271,48 @@ fun VoiceHomeScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Exit roleplay",
+                                    tint = SparkOrangeDark,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Optional active grammar practice voice continuation pill
+            AnimatedVisibility(visible = voiceState.activeGrammarContext != null) {
+                voiceState.activeGrammarContext?.let { ctx ->
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = SparkOrangeSoft,
+                        border = BorderStroke(1.dp, SparkOrange.copy(alpha = 0.4f)),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "GRAMÁTICA · ${ctx.topicTitle} (${ctx.score}/${ctx.totalQuestions})",
+                                    style = MaterialTheme.typography.labelSmall.copy(color = SparkOrangeDark),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = ctx.summary,
+                                    style = MaterialTheme.typography.bodyMedium.copy(color = InkPrimary),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            IconButton(onClick = onClearGrammarContext) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Exit grammar voice session",
                                     tint = SparkOrangeDark,
                                 )
                             }

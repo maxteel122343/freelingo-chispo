@@ -3,6 +3,7 @@ package com.example.data.ai
 import android.util.Log
 import com.example.BuildConfig
 import com.example.data.local.TutorMemoryEntity
+import com.example.data.model.ActiveGrammarVoiceContext
 import com.example.data.model.CefrLevel
 import com.example.data.model.GeneratedCardDraft
 import com.example.data.model.RoastIntensity
@@ -61,6 +62,7 @@ class QwenTutorAiRepository(
         roastIntensity: RoastIntensity,
         activeSituation: StudySituation?,
         memories: List<TutorMemoryEntity>,
+        grammarContext: ActiveGrammarVoiceContext?,
     ): TutorReply {
         if (!isApiKeyConfigured(apiKey)) {
             return fallbackRepository.replyToMessage(
@@ -71,6 +73,7 @@ class QwenTutorAiRepository(
                 roastIntensity = roastIntensity,
                 activeSituation = activeSituation,
                 memories = memories,
+                grammarContext = grammarContext,
             )
         }
 
@@ -81,6 +84,7 @@ class QwenTutorAiRepository(
             roastIntensity = roastIntensity,
             activeSituation = activeSituation,
             memories = memories,
+            grammarContext = grammarContext,
         )
 
         val rawContent = requestChatCompletion(
@@ -104,6 +108,7 @@ class QwenTutorAiRepository(
                 roastIntensity = roastIntensity,
                 activeSituation = activeSituation,
                 memories = memories,
+                grammarContext = grammarContext,
             )
         }
 
@@ -111,6 +116,7 @@ class QwenTutorAiRepository(
             rawContent = rawContent,
             userText = userText,
             activeSituation = activeSituation,
+            hasGrammarContext = grammarContext != null,
         )
     }
 
@@ -305,6 +311,7 @@ class QwenTutorAiRepository(
             roastIntensity: RoastIntensity,
             activeSituation: StudySituation?,
             memories: List<TutorMemoryEntity>,
+            grammarContext: ActiveGrammarVoiceContext? = null,
         ): String {
             val targetLang = SupportedLanguages.byCode(targetLanguageCode)
             val nativeLabel = SupportedLanguages.nativeName(nativeLanguageCode)
@@ -331,6 +338,18 @@ class QwenTutorAiRepository(
                 "Active roleplay situation: None (free speaking practice)."
             }
 
+            val grammarSection = if (grammarContext != null) {
+                """
+                Active grammar voice continuation:
+                - Topic: ${grammarContext.topicTitle} (${grammarContext.cefrLevel})
+                - Recent quiz score: ${grammarContext.score}/${grammarContext.totalQuestions}
+                - Rule focus: ${grammarContext.summary}
+                Actively test this exact grammar pattern in every [DESAFIO] and call out slips on it in [CORREÇÃO].
+                """.trimIndent()
+            } else {
+                "Active grammar voice continuation: None."
+            }
+
             val recentMemories = memories.take(MAX_MEMORIES_IN_PROMPT)
             val memoriesSection = if (recentMemories.isNotEmpty()) {
                 val formatted = recentMemories.joinToString(separator = "\n") { mem ->
@@ -342,7 +361,7 @@ class QwenTutorAiRepository(
             }
 
             return """
-                You are Chispa, a sharp, memorable, voice-first language tutor.
+                You are Chispa, a sharp, memorable, witty, voice-first language tutor.
 
                 Learner profile:
                 - Target language: ${targetLang.name} (${targetLang.code})
@@ -352,15 +371,18 @@ class QwenTutorAiRepository(
 
                 $situationSection
 
+                $grammarSection
+
                 $memoriesSection
 
                 Instructions:
-                - Give concise, natural coaching suitable to be read aloud by text-to-speech.
+                - Give concise, punchy coaching suitable to be read aloud by text-to-speech.
                 - Use $nativeLabel when clarifying subtle grammar errors, and keep examples/challenges focused on ${targetLang.name}.
+                - Never skip the roast or the challenge; make the learner smile while actually improving.
                 - You MUST respond using EXACTLY these three sections in order, with no extra preamble or closing text:
-                [CORREÇÃO] Concise correction of the learner's phrasing/grammar and a natural rewrite.
-                [ROAST] Witty roast calibrated to the roast intensity and CEFR level.
-                [DESAFIO] One clear next speaking challenge or prompt to answer right away.
+                [CORREÇÃO] Concise correction of the learner's phrasing/grammar and one natural rewrite.
+                [ROAST] Memorable witty roast calibrated to the roast intensity and CEFR level.
+                [DESAFIO] One clear, immediate speaking challenge or follow-up question to answer aloud right away.
             """.trimIndent()
         }
 
@@ -368,6 +390,7 @@ class QwenTutorAiRepository(
             rawContent: String,
             userText: String,
             activeSituation: StudySituation?,
+            hasGrammarContext: Boolean = false,
         ): TutorReply {
             val cleaned = rawContent.trim()
             val extractedCorrection = SECTION_CORRECTION_REGEX.find(cleaned)?.groupValues?.getOrNull(1)?.trim().orEmpty()
@@ -392,7 +415,7 @@ class QwenTutorAiRepository(
                 .ifBlank { cleaned }
 
             val wordCount = userText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
-            val xp = (12 + (wordCount.coerceAtMost(24) / 2) + if (activeSituation != null) 5 else 0)
+            val xp = (12 + (wordCount.coerceAtMost(24) / 2) + if (activeSituation != null || hasGrammarContext) 5 else 0)
 
             return TutorReply(
                 correction = correction,

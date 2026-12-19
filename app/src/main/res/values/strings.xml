@@ -3,6 +3,7 @@
     <string name="app_name">Chispa</string>
     <string name="nav_speak">Speak</string>
     <string name="nav_chat">Chat</string>
+    <string name="nav_games">Games</string>
     <string name="nav_study">Study</string>
     <string name="nav_cards">Cards</string>
     <string name="hold_to_speak">Hold to Speak</string>
