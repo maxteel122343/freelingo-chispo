@@ -12,10 +12,10 @@ import kotlinx.coroutines.delay
 /**
  * Contract for Chispa's AI tutor capabilities.
  *
- * The default implementation ([LocalPlaceholderTutorAiRepository]) returns clearly
- * labeled offline sample responses because Firebase AI Logic (Gemini) is not enabled
- * for this build. Swap this binding with a Firebase AI Logic implementation when
- * Firebase is enabled later.
+ * When `BuildConfig.QWEN_API_KEY` is configured via the Secrets panel in AI Studio (`.env`),
+ * [QwenTutorAiRepository] calls the OpenAI-compatible Qwen endpoint and falls back to
+ * [LocalPlaceholderTutorAiRepository] if offline or on error. When no key is configured,
+ * [LocalPlaceholderTutorAiRepository] is used directly for full offline functionality.
  */
 interface TutorAiRepository {
     val isPlaceholderMode: Boolean

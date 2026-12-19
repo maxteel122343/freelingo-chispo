@@ -4,6 +4,9 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.LocalPlaceholderTutorAiRepository
+import com.example.data.ai.QwenTutorAiRepository
+import com.example.data.ai.TutorAiRepository
+import java.io.Closeable
 import com.example.data.local.ChispaDatabase
 import com.example.data.local.ConversationEntity
 import com.example.data.local.FlashcardEntity
@@ -37,10 +40,16 @@ import kotlinx.coroutines.launch
 class ChispaViewModel(application: Application) : AndroidViewModel(application) {
     private val database = ChispaDatabase.getInstance(application)
     private val preferencesStore = PreferencesStore(application)
+    private val placeholderAiRepository = LocalPlaceholderTutorAiRepository()
+    private val aiRepository: TutorAiRepository = if (QwenTutorAiRepository.isApiKeyConfigured()) {
+        QwenTutorAiRepository(fallbackRepository = placeholderAiRepository)
+    } else {
+        placeholderAiRepository
+    }
     private val repository = ChispaRepository(
         dao = database.dao(),
         preferencesStore = preferencesStore,
-        aiRepository = LocalPlaceholderTutorAiRepository(),
+        aiRepository = aiRepository,
     )
 
     val preferences: StateFlow<UserPreferences> = repository.preferences
@@ -411,6 +420,7 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         voiceController.release()
+        (aiRepository as? Closeable)?.close()
         super.onCleared()
     }
 }
