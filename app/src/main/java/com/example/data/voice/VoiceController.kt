@@ -1,0 +1,227 @@
+package com.example.data.voice
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Coordinates Android SpeechRecognizer (STT) and TextToSpeech (TTS) with
+ * explicit BCP-47 language selection and instant barge-in interruption.
+ */
+class VoiceController(
+    context: Context,
+    private val onPartialResult: (String) -> Unit,
+    private val onFinalResult: (String) -> Unit,
+    private val onAudioLevel: (Float) -> Unit,
+    private val onError: (String) -> Unit,
+    private val onSpeakingChanged: (Boolean) -> Unit,
+) {
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var isListening = false
+
+    init {
+        try {
+            tts = TextToSpeech(appContext) { status ->
+                ttsReady = status == TextToSpeech.SUCCESS
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        mainHandler.post { onSpeakingChanged(true) }
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        mainHandler.post { onSpeakingChanged(false) }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        mainHandler.post { onSpeakingChanged(false) }
+                    }
+                })
+            }
+        } catch (_: Throwable) {
+            ttsReady = false
+        }
+    }
+
+    fun isSpeechRecognitionAvailable(): Boolean = try {
+        SpeechRecognizer.isRecognitionAvailable(appContext)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun startListening(bcp47Language: String) {
+        mainHandler.post {
+            stopSpeakingInternal()
+            if (!isSpeechRecognitionAvailable()) {
+                onError("Speech recognition isn't available on this device. Tap Type to chat!")
+                return@post
+            }
+
+            try {
+                if (speechRecognizer == null) {
+                    speechRecognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
+                        setRecognitionListener(createListener())
+                    }
+                }
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+                    )
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47Language)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, bcp47Language)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                }
+                isListening = true
+                onAudioLevel(0.15f)
+                speechRecognizer?.startListening(intent)
+            } catch (_: Throwable) {
+                isListening = false
+                onAudioLevel(0f)
+                onError("Couldn't start the microphone recognizer. Tap Type to chat instead.")
+            }
+        }
+    }
+
+    fun stopListening() {
+        mainHandler.post {
+            if (isListening) {
+                isListening = false
+                try {
+                    speechRecognizer?.stopListening()
+                } catch (_: Throwable) {
+                    // Ignore transient recognizer stop errors
+                }
+                onAudioLevel(0f)
+            }
+        }
+    }
+
+    fun speak(text: String, bcp47Language: String) {
+        mainHandler.post {
+            if (!ttsReady || text.isBlank()) {
+                onSpeakingChanged(false)
+                return@post
+            }
+            try {
+                val locale = Locale.forLanguageTag(bcp47Language)
+                val result = tts?.setLanguage(locale)
+                if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts?.language = Locale.UK
+                }
+                tts?.setSpeechRate(0.98f)
+                tts?.setPitch(1.04f)
+                val utteranceId = UUID.randomUUID().toString()
+                onSpeakingChanged(true)
+                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+            } catch (_: Throwable) {
+                onSpeakingChanged(false)
+            }
+        }
+    }
+
+    fun stopSpeaking() {
+        mainHandler.post { stopSpeakingInternal() }
+    }
+
+    private fun stopSpeakingInternal() {
+        try {
+            tts?.stop()
+        } catch (_: Throwable) {
+            // Safe cleanup
+        }
+        onSpeakingChanged(false)
+    }
+
+    private fun createListener() = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) = Unit
+        override fun onBeginningOfSpeech() = Unit
+
+        override fun onRmsChanged(rmsdB: Float) {
+            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.05f, 1f)
+            onAudioLevel(normalized)
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+        override fun onEndOfSpeech() {
+            isListening = false
+            onAudioLevel(0f)
+        }
+
+        override fun onError(error: Int) {
+            isListening = false
+            onAudioLevel(0f)
+            val msg = when (error) {
+                SpeechRecognizer.ERROR_AUDIO -> "Audio recording issue. Try again or tap Type."
+                SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that — hold to speak again or tap Type."
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard. Hold the button while talking."
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition needs network access on this device. Tap Type anytime."
+                else -> "Couldn't hear that clearly. Give it another go or tap Type."
+            }
+            onError(msg)
+        }
+
+        override fun onResults(results: Bundle?) {
+            isListening = false
+            onAudioLevel(0f)
+            val text = results
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (text.isNotEmpty()) {
+                onFinalResult(text)
+            } else {
+                onError("Didn't catch any words. Try again or tap Type.")
+            }
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val text = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (text.isNotEmpty()) {
+                onPartialResult(text)
+            }
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+    }
+
+    fun release() {
+        mainHandler.post {
+            try {
+                speechRecognizer?.destroy()
+            } catch (_: Throwable) {
+                // Ignore
+            }
+            speechRecognizer = null
+            try {
+                tts?.stop()
+                tts?.shutdown()
+            } catch (_: Throwable) {
+                // Ignore
+            }
+            tts = null
+        }
+    }
+}

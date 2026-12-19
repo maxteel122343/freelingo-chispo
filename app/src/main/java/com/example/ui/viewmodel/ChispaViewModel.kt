@@ -1,0 +1,416 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.ai.LocalPlaceholderTutorAiRepository
+import com.example.data.local.ChispaDatabase
+import com.example.data.local.ConversationEntity
+import com.example.data.local.FlashcardEntity
+import com.example.data.local.MessageEntity
+import com.example.data.local.PreferencesStore
+import com.example.data.local.StudyLessonEntity
+import com.example.data.local.TutorMemoryEntity
+import com.example.data.local.UserLanguageEntity
+import com.example.data.local.UserPreferences
+import com.example.data.model.CefrLevel
+import com.example.data.model.MemoryCategory
+import com.example.data.model.RoastIntensity
+import com.example.data.model.StudySituation
+import com.example.data.model.SupportedLanguages
+import com.example.data.model.VoiceInteractionState
+import com.example.data.model.VoicePhase
+import com.example.data.repository.ChispaRepository
+import com.example.data.voice.VoiceController
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ChispaViewModel(application: Application) : AndroidViewModel(application) {
+    private val database = ChispaDatabase.getInstance(application)
+    private val preferencesStore = PreferencesStore(application)
+    private val repository = ChispaRepository(
+        dao = database.dao(),
+        preferencesStore = preferencesStore,
+        aiRepository = LocalPlaceholderTutorAiRepository(),
+    )
+
+    val preferences: StateFlow<UserPreferences> = repository.preferences
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserPreferences())
+
+    val languages: StateFlow<List<UserLanguageEntity>> = repository.languages
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val activeLanguage: StateFlow<UserLanguageEntity?> = repository.activeLanguage
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val lessons: StateFlow<List<StudyLessonEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observeLessons(lang.code)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val flashcards: StateFlow<List<FlashcardEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observeFlashcards(lang.code)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val dueFlashcards: StateFlow<List<FlashcardEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observeDueFlashcards(lang.code)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val conversations: StateFlow<List<ConversationEntity>> = activeLanguage
+        .flatMapLatest { lang ->
+            if (lang == null) flowOf(emptyList()) else repository.observeConversations(lang.code)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _selectedChatId = MutableStateFlow<Long?>(null)
+    val selectedChatId: StateFlow<Long?> = _selectedChatId.asStateFlow()
+
+    val activeChatMessages: StateFlow<List<MessageEntity>> = _selectedChatId
+        .flatMapLatest { id ->
+            if (id == null) flowOf(emptyList()) else repository.observeMessages(id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val memories: StateFlow<List<TutorMemoryEntity>> = repository.memories
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _voiceState = MutableStateFlow(VoiceInteractionState())
+    val voiceState: StateFlow<VoiceInteractionState> = _voiceState.asStateFlow()
+
+    private val _isChatSending = MutableStateFlow(false)
+    val isChatSending: StateFlow<Boolean> = _isChatSending.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val _isInitialized = MutableStateFlow(false)
+    val isInitialized: StateFlow<Boolean> = _isInitialized.asStateFlow()
+
+    private var voiceConversationId: Long? = null
+
+    private val voiceController = VoiceController(
+        context = application,
+        onPartialResult = { partial ->
+            _voiceState.update { it.copy(partialTranscript = partial, errorMessage = null) }
+        },
+        onFinalResult = { finalText ->
+            _voiceState.update { it.copy(partialTranscript = "", lastUserUtterance = finalText) }
+            submitVoiceUtterance(finalText)
+        },
+        onAudioLevel = { level ->
+            _voiceState.update { it.copy(audioLevel = level) }
+        },
+        onError = { message ->
+            _voiceState.update {
+                it.copy(
+                    phase = VoicePhase.IDLE,
+                    audioLevel = 0f,
+                    errorMessage = message,
+                )
+            }
+        },
+        onSpeakingChanged = { speaking ->
+            _voiceState.update { current ->
+                if (speaking) {
+                    current.copy(phase = VoicePhase.SPEAKING)
+                } else if (current.phase == VoicePhase.SPEAKING) {
+                    current.copy(phase = VoicePhase.IDLE)
+                } else {
+                    current
+                }
+            }
+        },
+    )
+
+    init {
+        viewModelScope.launch {
+            repository.ensureInitialized()
+            _isInitialized.value = true
+        }
+    }
+
+    fun clearStatusBanner() {
+        _statusBanner.value = null
+    }
+
+    fun clearVoiceError() {
+        _voiceState.update { it.copy(errorMessage = null) }
+    }
+
+    fun completeOnboarding(
+        targetLanguageCode: String,
+        cefrLevel: CefrLevel,
+        roastIntensity: RoastIntensity,
+        nativeLanguageCode: String,
+    ) {
+        viewModelScope.launch {
+            repository.completeOnboarding(
+                targetLanguageCode = targetLanguageCode,
+                cefrLevel = cefrLevel,
+                roastIntensity = roastIntensity,
+                nativeLanguageCode = nativeLanguageCode,
+            )
+            resetSessionStateForLanguageSwitch()
+        }
+    }
+
+    fun switchOrAddLanguage(code: String, level: CefrLevel = CefrLevel.A1) {
+        viewModelScope.launch {
+            voiceController.stopSpeaking()
+            voiceController.stopListening()
+            repository.addOrActivateLanguage(code, level)
+            resetSessionStateForLanguageSwitch()
+            val lang = SupportedLanguages.byCode(code)
+            _statusBanner.value = "Switched to ${lang.flagEmoji} ${lang.name}"
+        }
+    }
+
+    private fun resetSessionStateForLanguageSwitch() {
+        voiceConversationId = null
+        _selectedChatId.value = null
+        _voiceState.value = VoiceInteractionState()
+    }
+
+    fun startVoiceListening() {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        val bcp47 = SupportedLanguages.byCode(code).bcp47
+        // Instant barge-in: stop TTS immediately before opening mic.
+        voiceController.stopSpeaking()
+        _voiceState.update {
+            it.copy(
+                phase = VoicePhase.LISTENING,
+                partialTranscript = "",
+                errorMessage = null,
+            )
+        }
+        voiceController.startListening(bcp47)
+    }
+
+    fun stopVoiceListening() {
+        voiceController.stopListening()
+        _voiceState.update { current ->
+            if (current.phase == VoicePhase.LISTENING) {
+                current.copy(phase = VoicePhase.IDLE, audioLevel = 0f)
+            } else {
+                current
+            }
+        }
+    }
+
+    fun submitVoiceUtterance(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        val situation = _voiceState.value.activeSituation
+        viewModelScope.launch {
+            _voiceState.update {
+                it.copy(
+                    phase = VoicePhase.THINKING,
+                    lastUserUtterance = clean,
+                    partialTranscript = "",
+                    errorMessage = null,
+                )
+            }
+            val (convId, reply) = repository.sendTutorTurn(
+                conversationId = voiceConversationId,
+                languageCode = code,
+                userText = clean,
+                source = "voice",
+                situation = situation,
+            )
+            voiceConversationId = convId
+            _voiceState.update {
+                it.copy(
+                    phase = VoicePhase.IDLE,
+                    lastReply = reply,
+                    audioLevel = 0f,
+                )
+            }
+            if (preferences.value.autoSpeakEnabled) {
+                speakText(reply.spokenText, code)
+            }
+        }
+    }
+
+    fun startSituationRoleplay(situation: StudySituation) {
+        voiceController.stopSpeaking()
+        voiceConversationId = null
+        _voiceState.value = VoiceInteractionState(activeSituation = situation)
+    }
+
+    fun clearActiveSituation() {
+        voiceConversationId = null
+        _voiceState.update { it.copy(activeSituation = null) }
+    }
+
+    fun speakText(text: String, languageCode: String? = null) {
+        val code = languageCode ?: activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        val bcp47 = SupportedLanguages.byCode(code).bcp47
+        voiceController.speak(text, bcp47)
+    }
+
+    fun stopSpeaking() {
+        voiceController.stopSpeaking()
+    }
+
+    fun selectConversation(id: Long?) {
+        _selectedChatId.value = id
+    }
+
+    fun startNewChat() {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            val newId = repository.createConversation(code, "New Chispa Chat", source = "chat")
+            _selectedChatId.value = newId
+        }
+    }
+
+    fun deleteConversation(id: Long) {
+        viewModelScope.launch {
+            repository.deleteConversation(id)
+            if (_selectedChatId.value == id) _selectedChatId.value = null
+        }
+    }
+
+    fun sendChatMessage(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            _isChatSending.value = true
+            try {
+                val (convId, reply) = repository.sendTutorTurn(
+                    conversationId = _selectedChatId.value,
+                    languageCode = code,
+                    userText = clean,
+                    source = "chat",
+                    situation = null,
+                )
+                _selectedChatId.value = convId
+                if (preferences.value.autoSpeakEnabled) {
+                    speakText(reply.spokenText, code)
+                }
+            } finally {
+                _isChatSending.value = false
+            }
+        }
+    }
+
+    fun savePhraseToFlashcards(word: String, example: String) {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            repository.addFlashcard(
+                languageCode = code,
+                word = word.take(64),
+                definition = "Saved from Chispa session",
+                translation = "Tap edit or practice aloud",
+                exampleSentence = example,
+                source = "chat",
+            )
+            _statusBanner.value = "Saved phrase to Cards"
+        }
+    }
+
+    fun toggleLessonCompleted(lesson: StudyLessonEntity) {
+        viewModelScope.launch {
+            repository.toggleLessonCompleted(lesson)
+        }
+    }
+
+    fun completePlacementTest(answers: Map<String, String>): CefrLevel {
+        val level = repository.scorePlacement(answers)
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            repository.setLanguageLevel(code, level)
+            _statusBanner.value = "Level updated to ${level.code} (${level.label})"
+        }
+        return level
+    }
+
+    fun setLanguageLevel(level: CefrLevel) {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            repository.setLanguageLevel(code, level)
+            _statusBanner.value = "Study plan rebuilt for ${level.code}"
+        }
+    }
+
+    fun reviewCard(card: FlashcardEntity, quality: Int) {
+        viewModelScope.launch {
+            repository.reviewFlashcard(card, quality)
+        }
+    }
+
+    fun addFlashcard(word: String, definition: String, translation: String, example: String) {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            repository.addFlashcard(code, word, definition, translation, example, source = "manual")
+            _statusBanner.value = "Added \"$word\""
+        }
+    }
+
+    fun generateFlashcards(topic: String, count: Int) {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            val saved = repository.generateAndSaveFlashcards(code, topic, count)
+            _statusBanner.value = "Added $saved sample cards for \"$topic\""
+        }
+    }
+
+    fun toggleCardSuspended(card: FlashcardEntity) {
+        viewModelScope.launch {
+            repository.toggleCardSuspended(card)
+        }
+    }
+
+    fun deleteFlashcard(cardId: Long) {
+        viewModelScope.launch {
+            repository.deleteFlashcard(cardId)
+        }
+    }
+
+    fun addMemory(content: String, category: MemoryCategory) {
+        val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
+        viewModelScope.launch {
+            repository.addMemory(content, category, code)
+            _statusBanner.value = "Memory saved"
+        }
+    }
+
+    fun deleteMemory(memoryId: Long) {
+        viewModelScope.launch {
+            repository.deleteMemory(memoryId)
+        }
+    }
+
+    fun setNativeLanguage(code: String) {
+        viewModelScope.launch { repository.setNativeLanguage(code) }
+    }
+
+    fun setRoastIntensity(intensity: RoastIntensity) {
+        viewModelScope.launch { repository.setRoastIntensity(intensity) }
+    }
+
+    fun setAutoSpeak(enabled: Boolean) {
+        viewModelScope.launch { repository.setAutoSpeak(enabled) }
+    }
+
+    override fun onCleared() {
+        voiceController.release()
+        super.onCleared()
+    }
+}
