@@ -104,6 +104,12 @@ interface ChispaDao {
     @Query("SELECT * FROM tutor_memories ORDER BY createdAt DESC LIMIT 12")
     suspend fun getRecentMemories(): List<TutorMemoryEntity>
 
+    @Query("SELECT * FROM tutor_memories ORDER BY createdAt DESC")
+    suspend fun getAllMemories(): List<TutorMemoryEntity>
+
+    @Query("SELECT * FROM user_languages ORDER BY code ASC")
+    suspend fun getAllLanguages(): List<UserLanguageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMemory(memory: TutorMemoryEntity): Long
 

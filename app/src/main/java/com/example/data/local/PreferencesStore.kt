@@ -15,6 +15,7 @@ data class UserPreferences(
     val nativeLanguage: String = "en",
     val roastIntensity: RoastIntensity = RoastIntensity.SPICY,
     val autoSpeakEnabled: Boolean = true,
+    val conversationModeEnabled: Boolean = false,
     val onboardingCompleted: Boolean = false,
 )
 
@@ -23,6 +24,7 @@ class PreferencesStore(private val context: Context) {
         val NATIVE_LANGUAGE = stringPreferencesKey("native_language")
         val ROAST_INTENSITY = stringPreferencesKey("roast_intensity")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak")
+        val CONVERSATION_MODE = booleanPreferencesKey("conversation_mode")
         val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
     }
 
@@ -31,6 +33,7 @@ class PreferencesStore(private val context: Context) {
             nativeLanguage = prefs[Keys.NATIVE_LANGUAGE] ?: "en",
             roastIntensity = RoastIntensity.fromName(prefs[Keys.ROAST_INTENSITY] ?: RoastIntensity.SPICY.name),
             autoSpeakEnabled = prefs[Keys.AUTO_SPEAK] ?: true,
+            conversationModeEnabled = prefs[Keys.CONVERSATION_MODE] ?: false,
             onboardingCompleted = prefs[Keys.ONBOARDING_DONE] ?: false,
         )
     }
@@ -45,6 +48,10 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setAutoSpeak(enabled: Boolean) {
         context.chispaDataStore.edit { it[Keys.AUTO_SPEAK] = enabled }
+    }
+
+    suspend fun setConversationMode(enabled: Boolean) {
+        context.chispaDataStore.edit { it[Keys.CONVERSATION_MODE] = enabled }
     }
 
     suspend fun setOnboardingCompleted(completed: Boolean) {

@@ -17,6 +17,7 @@ import com.example.data.model.SeedCatalog
 import com.example.data.model.StudySituation
 import com.example.data.model.SupportedLanguages
 import com.example.data.model.TutorReply
+import com.example.data.remote.SupabaseRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import java.text.SimpleDateFormat
@@ -28,6 +29,7 @@ class ChispaRepository(
     private val dao: ChispaDao,
     private val preferencesStore: PreferencesStore,
     val aiRepository: TutorAiRepository,
+    val supabaseRepository: SupabaseRepository? = null,
 ) {
     val preferences: Flow<UserPreferences> = preferencesStore.preferences
     val languages: Flow<List<UserLanguageEntity>> = dao.observeLanguages()
@@ -106,8 +108,12 @@ class ChispaRepository(
 
     suspend fun setLanguageLevel(languageCode: String, level: CefrLevel) {
         val existing = dao.getLanguage(languageCode) ?: return
-        dao.upsertLanguage(existing.copy(cefrLevel = level.code))
+        val updated = existing.copy(cefrLevel = level.code)
+        dao.upsertLanguage(updated)
         seedPlanForLanguage(languageCode, level)
+        if (supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.saveLanguageProgress(updated)
+        }
     }
 
     suspend fun toggleLessonCompleted(lesson: StudyLessonEntity) {
@@ -284,22 +290,113 @@ class ChispaRepository(
         provenanceLanguageCode: String,
     ) {
         if (content.isBlank()) return
-        dao.insertMemory(
-            TutorMemoryEntity(
-                content = content.trim(),
-                category = category.name,
-                studyLanguageCode = provenanceLanguageCode,
-            ),
+        val entity = TutorMemoryEntity(
+            content = content.trim(),
+            category = category.name,
+            studyLanguageCode = provenanceLanguageCode,
         )
+        val insertedId = dao.insertMemory(entity)
+        if (supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.saveMemory(entity.copy(id = insertedId))
+        }
     }
 
     suspend fun deleteMemory(memoryId: Long) {
+        val existing = dao.getAllMemories().firstOrNull { it.id == memoryId }
         dao.deleteMemory(memoryId)
+        if (existing != null && supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.deleteMemoryByContent(existing.content, existing.studyLanguageCode)
+        }
+    }
+
+    /**
+     * Offline-first bidirectional sync with Supabase when authenticated.
+     * Merges remote records into Room without deleting local data.
+     */
+    suspend fun syncWithCloud(): Result<String> {
+        val remote = supabaseRepository
+            ?: return Result.failure(IllegalStateException("Sincronização indisponível."))
+        if (remote.currentUserId() == null) {
+            return Result.failure(IllegalStateException("Entre na sua conta para sincronizar."))
+        }
+
+        // 1. Push local languages & pull remote progress
+        val localLanguages = dao.getAllLanguages()
+        for (lang in localLanguages) {
+            remote.saveLanguageProgress(lang)
+        }
+        remote.fetchAllLanguageProgress().onSuccess { rows ->
+            for (row in rows) {
+                val local = dao.getLanguage(row.languageCode)
+                if (local == null) {
+                    val canonical = SupportedLanguages.byCode(row.languageCode).code
+                    dao.upsertLanguage(
+                        UserLanguageEntity(
+                            code = canonical,
+                            cefrLevel = row.cefrLevel,
+                            xpTotal = row.xpTotal,
+                            streakDays = row.streakDays,
+                            lastActiveDate = row.lastActiveDate,
+                            isActive = false,
+                        ),
+                    )
+                    seedPlanForLanguage(canonical, CefrLevel.fromCode(row.cefrLevel))
+                    seedStarterCardsIfEmpty(canonical)
+                } else {
+                    val mergedXp = maxOf(local.xpTotal, row.xpTotal)
+                    val mergedStreak = maxOf(local.streakDays, row.streakDays)
+                    val mergedDate = listOfNotNull(local.lastActiveDate, row.lastActiveDate).maxOrNull()
+                    if (mergedXp != local.xpTotal || mergedStreak != local.streakDays || mergedDate != local.lastActiveDate) {
+                        dao.upsertLanguage(
+                            local.copy(
+                                xpTotal = mergedXp,
+                                streakDays = mergedStreak,
+                                lastActiveDate = mergedDate,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Push local memories & pull remote memories (deduplicated by language + content)
+        val localMemories = dao.getAllMemories()
+        val localKeys = localMemories.map { "${it.studyLanguageCode}::${it.content.trim().lowercase()}" }.toMutableSet()
+        for (mem in localMemories) {
+            remote.saveMemory(mem)
+        }
+        var importedMemories = 0
+        remote.fetchMemories().onSuccess { rows ->
+            for (row in rows) {
+                val key = "${row.studyLanguageCode}::${row.content.trim().lowercase()}"
+                if (localKeys.add(key)) {
+                    dao.insertMemory(
+                        TutorMemoryEntity(
+                            content = row.content.trim(),
+                            category = row.category,
+                            studyLanguageCode = row.studyLanguageCode,
+                            createdAt = row.createdAtEpochMs,
+                        ),
+                    )
+                    importedMemories++
+                }
+            }
+        }.onFailure { err ->
+            return Result.failure(err)
+        }
+
+        val message = if (importedMemories > 0) {
+            "Sincronizado ($importedMemories novas memórias)"
+        } else {
+            "Sincronizado com sucesso"
+        }
+        return Result.success(message)
     }
 
     suspend fun setNativeLanguage(code: String) = preferencesStore.setNativeLanguage(code)
     suspend fun setRoastIntensity(intensity: RoastIntensity) = preferencesStore.setRoastIntensity(intensity)
     suspend fun setAutoSpeak(enabled: Boolean) = preferencesStore.setAutoSpeak(enabled)
+    suspend fun setConversationMode(enabled: Boolean) = preferencesStore.setConversationMode(enabled)
 
     /**
      * Deterministic adaptive placement score matching FreeLingo's CEFR banding.
@@ -332,13 +429,15 @@ class ChispaRepository(
             yesterdayStr -> existing.streakDays + 1
             else -> 1
         }
-        dao.upsertLanguage(
-            existing.copy(
-                xpTotal = existing.xpTotal + xpDelta,
-                streakDays = newStreak,
-                lastActiveDate = todayStr,
-            ),
+        val updated = existing.copy(
+            xpTotal = existing.xpTotal + xpDelta,
+            streakDays = newStreak,
+            lastActiveDate = todayStr,
         )
+        dao.upsertLanguage(updated)
+        if (supabaseRepository?.currentUserId() != null) {
+            supabaseRepository.saveLanguageProgress(updated)
+        }
     }
 
     private suspend fun seedPlanForLanguage(languageCode: String, level: CefrLevel) {

@@ -20,11 +20,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,12 +48,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.size
 import com.example.data.local.TutorMemoryEntity
 import com.example.data.local.UserLanguageEntity
 import com.example.data.local.UserPreferences
 import com.example.data.model.MemoryCategory
 import com.example.data.model.RoastIntensity
 import com.example.data.model.SupportedLanguages
+import com.example.data.remote.AuthUiState
 import com.example.ui.components.AiPlaceholderNotice
 import com.example.ui.components.LanguagePickerSheet
 import com.example.ui.theme.ChispaBorder
@@ -69,7 +75,13 @@ fun SettingsScreen(
     userLanguages: List<UserLanguageEntity>,
     preferences: UserPreferences,
     memories: List<TutorMemoryEntity>,
+    authState: AuthUiState,
+    isSyncing: Boolean,
+    isLiveAiEnabled: Boolean,
     onBack: () -> Unit,
+    onOpenAuth: () -> Unit,
+    onSyncNow: () -> Unit,
+    onSignOut: () -> Unit,
     onSwitchOrAddLanguage: (String) -> Unit,
     onSetNativeLanguage: (String) -> Unit,
     onSetRoastIntensity: (RoastIntensity) -> Unit,
@@ -116,8 +128,127 @@ fun SettingsScreen(
                 )
             }
 
-            // AI Mode Notice
-            AiPlaceholderNotice()
+            // AI Mode Notice (only shown when running offline placeholder)
+            if (!isLiveAiEnabled) {
+                AiPlaceholderNotice()
+            }
+
+            // Account & Cloud Sync (Supabase)
+            SectionLabel("CONTA E SINCRONIZAÇÃO (SUPABASE)")
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = ChispaWhite,
+                border = BorderStroke(1.dp, ChispaBorder),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    when (authState) {
+                        is AuthUiState.SignedIn -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudDone,
+                                    contentDescription = "Conectado",
+                                    tint = SparkOrangeDark,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = authState.user.email ?: "Conta conectada",
+                                        style = MaterialTheme.typography.titleMedium.copy(color = InkPrimary),
+                                    )
+                                    Text(
+                                        text = "Offline-first ativo · Room + Supabase",
+                                        style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onSyncNow,
+                                    enabled = !isSyncing,
+                                    colors = ButtonDefaults.buttonColors(containerColor = SparkOrange),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_sync_now"),
+                                ) {
+                                    if (isSyncing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            color = ChispaWhite,
+                                            strokeWidth = 2.dp,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Sync,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Sincronizar")
+                                    }
+                                }
+                                TextButton(
+                                    onClick = onSignOut,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_sign_out"),
+                                ) {
+                                    Text("Sair", color = ErrorRed)
+                                }
+                            }
+                        }
+                        is AuthUiState.NotConfigured -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudOff,
+                                    contentDescription = "Modo local",
+                                    tint = InkMuted,
+                                )
+                                Text(
+                                    text = "Modo 100% local. Configure SUPABASE_URL e SUPABASE_ANON_KEY nos Secrets para ativar login e sync.",
+                                    style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            TextButton(
+                                onClick = onOpenAuth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_open_auth"),
+                            ) {
+                                Text("Ver status da conta", color = SparkOrangeDark)
+                            }
+                        }
+                        else -> {
+                            Text(
+                                text = "Entre ou crie sua conta para sincronizar XP, streak e memórias entre Android e Web.",
+                                style = MaterialTheme.typography.bodyMedium.copy(color = InkMuted),
+                            )
+                            Button(
+                                onClick = onOpenAuth,
+                                colors = ButtonDefaults.buttonColors(containerColor = SparkOrange),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_open_auth"),
+                            ) {
+                                Text("Entrar ou criar conta")
+                            }
+                        }
+                    }
+                }
+            }
 
             // Multi-language tracks
             SectionLabel("MY LANGUAGES (ISOLATED PROGRESS)")

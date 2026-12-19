@@ -31,6 +31,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -49,6 +50,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
 import com.example.data.model.RoastIntensity
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.FlashcardsScreen
 import com.example.ui.screens.OnboardingScreen
@@ -79,6 +81,9 @@ data object CardsRoute
 
 @Serializable
 data object SettingsRoute
+
+@Serializable
+data object AuthRoute
 
 private data class NavTab(
     val route: Any,
@@ -111,6 +116,11 @@ fun ChispaApp(viewModel: ChispaViewModel) {
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val isChatSending by viewModel.isChatSending.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val authState by viewModel.authState.collectAsStateWithLifecycle()
+    val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
+    val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
+    val authError by viewModel.authError.collectAsStateWithLifecycle()
+    val authInfo by viewModel.authInfo.collectAsStateWithLifecycle()
 
     if (!isInitialized) {
         Box(
@@ -136,7 +146,8 @@ fun ChispaApp(viewModel: ChispaViewModel) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
-    val isSettingsRoute = currentDestination?.hasRoute(SettingsRoute::class) == true
+    val isSettingsRoute = currentDestination?.hasRoute(SettingsRoute::class) == true ||
+        currentDestination?.hasRoute(AuthRoute::class) == true
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(statusBanner) {
@@ -241,10 +252,17 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                     modifier = Modifier.weight(1f),
                 ) {
                     composable<SpeakRoute> {
+                        DisposableEffect(Unit) {
+                            viewModel.setVoiceScreenActive(true)
+                            onDispose { viewModel.setVoiceScreenActive(false) }
+                        }
                         VoiceHomeScreen(
                             activeLanguage = activeLanguage,
                             roastIntensity = preferences.roastIntensity,
                             voiceState = voiceState,
+                            conversationModeEnabled = preferences.conversationModeEnabled,
+                            isLiveAiEnabled = viewModel.isLiveAiEnabled,
+                            onToggleConversationMode = viewModel::setConversationMode,
                             onStartListening = viewModel::startVoiceListening,
                             onStopListening = viewModel::stopVoiceListening,
                             onSubmitText = viewModel::submitVoiceUtterance,
@@ -313,13 +331,43 @@ fun ChispaApp(viewModel: ChispaViewModel) {
                             userLanguages = languages,
                             preferences = preferences,
                             memories = memories,
+                            authState = authState,
+                            isSyncing = isSyncing,
+                            isLiveAiEnabled = viewModel.isLiveAiEnabled,
                             onBack = { navController.popBackStack() },
+                            onOpenAuth = {
+                                viewModel.clearAuthMessages()
+                                navController.navigate(AuthRoute)
+                            },
+                            onSyncNow = viewModel::syncWithCloud,
+                            onSignOut = viewModel::signOut,
                             onSwitchOrAddLanguage = { code -> viewModel.switchOrAddLanguage(code) },
                             onSetNativeLanguage = viewModel::setNativeLanguage,
                             onSetRoastIntensity = viewModel::setRoastIntensity,
                             onSetAutoSpeak = viewModel::setAutoSpeak,
                             onAddMemory = viewModel::addMemory,
                             onDeleteMemory = viewModel::deleteMemory,
+                        )
+                    }
+
+                    composable<AuthRoute> {
+                        AuthScreen(
+                            authState = authState,
+                            isBusy = isAuthBusy,
+                            errorMessage = authError,
+                            infoMessage = authInfo,
+                            onSignIn = { email, password ->
+                                viewModel.signIn(email, password) {
+                                    navController.popBackStack()
+                                }
+                            },
+                            onSignUp = { email, password ->
+                                viewModel.signUp(email, password) {
+                                    navController.popBackStack()
+                                }
+                            },
+                            onClearMessages = viewModel::clearAuthMessages,
+                            onContinueOffline = { navController.popBackStack() },
                         )
                     }
                 }

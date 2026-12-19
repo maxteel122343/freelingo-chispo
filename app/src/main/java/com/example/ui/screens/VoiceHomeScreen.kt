@@ -5,9 +5,14 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +48,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -96,6 +103,9 @@ fun VoiceHomeScreen(
     activeLanguage: UserLanguageEntity?,
     roastIntensity: RoastIntensity,
     voiceState: VoiceInteractionState,
+    conversationModeEnabled: Boolean,
+    isLiveAiEnabled: Boolean,
+    onToggleConversationMode: (Boolean) -> Unit,
     onStartListening: () -> Unit,
     onStopListening: () -> Unit,
     onSubmitText: (String) -> Unit,
@@ -126,12 +136,21 @@ fun VoiceHomeScreen(
     var typedInput by rememberSaveable { mutableStateOf("") }
     var isHoldingButton by remember { mutableStateOf(false) }
 
+    var pendingEnableConversation by remember { mutableStateOf(false) }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasMicPermission = granted
         if (granted) {
-            onStartListening()
+            if (pendingEnableConversation) {
+                pendingEnableConversation = false
+                onToggleConversationMode(true)
+            } else {
+                onStartListening()
+            }
+        } else {
+            pendingEnableConversation = false
         }
     }
 
@@ -330,24 +349,129 @@ fun VoiceHomeScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // Primary centered Hold to Speak button
-            val holdButtonLabel = when (voiceState.phase) {
-                VoicePhase.LISTENING -> stringResource(R.string.listening_now)
-                VoicePhase.SPEAKING -> stringResource(R.string.tap_to_interrupt)
-                VoicePhase.THINKING -> stringResource(R.string.thinking_now)
-                VoicePhase.IDLE -> stringResource(R.string.hold_to_speak)
-            }
-            val buttonBg = when (voiceState.phase) {
-                VoicePhase.LISTENING -> SparkOrangeDark
-                VoicePhase.SPEAKING -> InkPrimary
-                VoicePhase.THINKING -> SparkOrange.copy(alpha = 0.8f)
-                VoicePhase.IDLE -> SparkOrange
-            }
-
+            // Continuous conversation mode toggle + active mic indicator
             Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (conversationModeEnabled) ErrorRedSoft else ChispaWhite,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (conversationModeEnabled) ErrorRed.copy(alpha = 0.45f) else ChispaBorder,
+                ),
                 modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("conversation_mode_card"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        ActiveMicDot(
+                            active = conversationModeEnabled && voiceState.phase == VoicePhase.LISTENING,
+                            standby = conversationModeEnabled,
+                        )
+                        Column {
+                            Text(
+                                text = stringResource(R.string.conversation_mode_label),
+                                style = MaterialTheme.typography.titleSmall.copy(color = InkPrimary),
+                            )
+                            Text(
+                                text = if (conversationModeEnabled) {
+                                    stringResource(R.string.conversation_mode_active)
+                                } else {
+                                    "Mãos livres · envia após ~1.8s de silêncio"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = if (conversationModeEnabled) ErrorRed else InkMuted,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = conversationModeEnabled,
+                        onCheckedChange = { enable ->
+                            if (enable && !hasMicPermission) {
+                                pendingEnableConversation = true
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            } else {
+                                onToggleConversationMode(enable)
+                            }
+                        },
+                        modifier = Modifier.testTag("conversation_mode_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = ChispaWhite,
+                            checkedTrackColor = ErrorRed,
+                        ),
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = voiceState.phase == VoicePhase.LISTENING) {
+                VoiceWaveformIndicator(
+                    audioLevel = voiceState.audioLevel,
+                    modifier = Modifier.padding(top = 12.dp),
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Primary centered voice action button
+            val holdButtonLabel = when {
+                voiceState.phase == VoicePhase.SPEAKING -> stringResource(R.string.tap_to_interrupt)
+                voiceState.phase == VoicePhase.THINKING -> stringResource(R.string.thinking_now)
+                conversationModeEnabled && voiceState.phase == VoicePhase.LISTENING -> stringResource(R.string.tap_to_pause_mic)
+                conversationModeEnabled -> "Iniciar escuta"
+                voiceState.phase == VoicePhase.LISTENING -> stringResource(R.string.listening_now)
+                else -> stringResource(R.string.hold_to_speak)
+            }
+            val buttonBg = when {
+                voiceState.phase == VoicePhase.LISTENING && conversationModeEnabled -> ErrorRed
+                voiceState.phase == VoicePhase.LISTENING -> SparkOrangeDark
+                voiceState.phase == VoicePhase.SPEAKING -> InkPrimary
+                voiceState.phase == VoicePhase.THINKING -> SparkOrange.copy(alpha = 0.8f)
+                else -> SparkOrange
+            }
+
+            val buttonModifier = if (conversationModeEnabled) {
+                Modifier
+                    .scale(buttonScale)
+                    .size(width = 236.dp, height = 74.dp)
+                    .testTag("hold_to_speak_button")
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = holdButtonLabel
+                    }
+                    .pointerInput(hasMicPermission, voiceState.phase) {
+                        detectTapGestures(
+                            onTap = {
+                                if (!hasMicPermission) {
+                                    pendingEnableConversation = true
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    return@detectTapGestures
+                                }
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                when (voiceState.phase) {
+                                    VoicePhase.LISTENING -> onStopListening()
+                                    VoicePhase.SPEAKING -> onStartListening() // instant barge-in
+                                    VoicePhase.IDLE -> onStartListening()
+                                    VoicePhase.THINKING -> Unit
+                                }
+                            },
+                        )
+                    }
+            } else {
+                Modifier
                     .scale(buttonScale)
                     .size(width = 236.dp, height = 74.dp)
                     .testTag("hold_to_speak_button")
@@ -370,7 +494,11 @@ fun VoiceHomeScreen(
                                 onStopListening()
                             },
                         )
-                    },
+                    }
+            }
+
+            Surface(
+                modifier = buttonModifier,
                 shape = CircleShape,
                 color = buttonBg,
                 shadowElevation = if (voiceState.phase == VoicePhase.LISTENING) 10.dp else 4.dp,
@@ -388,7 +516,10 @@ fun VoiceHomeScreen(
                         )
                     } else {
                         Icon(
-                            imageVector = if (voiceState.phase == VoicePhase.SPEAKING) {
+                            imageVector = if (
+                                voiceState.phase == VoicePhase.SPEAKING ||
+                                (conversationModeEnabled && voiceState.phase == VoicePhase.LISTENING)
+                            ) {
                                 Icons.Rounded.Stop
                             } else {
                                 Icons.Rounded.Mic
@@ -564,7 +695,7 @@ fun VoiceHomeScreen(
                 }
             }
 
-            if (voiceState.lastReply == null) {
+            if (voiceState.lastReply == null && !isLiveAiEnabled) {
                 Spacer(modifier = Modifier.height(24.dp))
                 AiPlaceholderNotice()
             }
@@ -580,5 +711,68 @@ fun VoiceHomeScreen(
             onSelect = { onSwitchLanguage(it.code) },
             onDismiss = { showLanguagePicker = false },
         )
+    }
+}
+
+@Composable
+private fun ActiveMicDot(
+    active: Boolean,
+    standby: Boolean,
+) {
+    val infinite = rememberInfiniteTransition(label = "mic_dot")
+    val pulse by infinite.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 650),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "dot_alpha",
+    )
+    val dotColor = when {
+        active -> ErrorRed.copy(alpha = pulse)
+        standby -> ErrorRed.copy(alpha = 0.55f)
+        else -> InkMuted.copy(alpha = 0.35f)
+    }
+    Box(
+        modifier = Modifier
+            .size(12.dp)
+            .background(color = dotColor, shape = CircleShape)
+            .testTag("active_mic_dot"),
+    )
+}
+
+@Composable
+private fun VoiceWaveformIndicator(
+    audioLevel: Float,
+    modifier: Modifier = Modifier,
+) {
+    val infinite = rememberInfiniteTransition(label = "waveform")
+    val phase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 520),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "wave_phase",
+    )
+    val clamped = audioLevel.coerceIn(0.15f, 1f)
+    val multipliers = listOf(0.45f, 0.85f, 1f, 0.72f, 0.92f, 0.58f, 0.4f)
+    Row(
+        modifier = modifier.height(28.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        multipliers.forEachIndexed { idx, base ->
+            val wobble = if (idx % 2 == 0) phase else (1f - phase)
+            val barHeight = (8f + 18f * clamped * (base * 0.65f + wobble * 0.35f)).dp
+            Box(
+                modifier = Modifier
+                    .width(5.dp)
+                    .height(barHeight)
+                    .background(color = ErrorRed, shape = CircleShape),
+            )
+        }
     }
 }

@@ -1,30 +1,42 @@
-# Chispa (Android)
+# Chispa (Android + Web PWA)
 
-Native Kotlin and Jetpack Compose rewrite of the FreeLingo / Chispa language tutor.
+Native Kotlin / Jetpack Compose language tutor paired with a companion Next.js PWA in `/web`, sharing the same **Qwen** prompt contract (`[CORREÇÃO]`, `[ROAST]`, `[DESAFIO]`) and **Supabase** backend schema.
 
 ## Highlights
 
-- **Voice-First Coaching**: Warm sunlit cream interface featuring the animated Chispa mascot, a prominent **Hold to Speak** button with Android `SpeechRecognizer`, `TextToSpeech` playback with instant barge-in interruption, and a discreet **Type** fallback.
-- **20 Target Languages (Isolated Progress)**: Canonical default `en-GB` (with `en-US` and 18 other languages supported). Each language maintains isolated study plans, lessons, flashcards, conversations, XP, and streaks.
-- **Structured Tutor Feedback**: Every turn returns **Correction**, **Roast**, and **Next Challenge** tuned to the active CEFR level (`A1`–`C2`) and Roast Intensity (`Playful`, `Spicy`, `Surgical`).
-- **Study Plan & 50 Speaking Situations**: Deterministic CEFR lesson tracks, an adaptive 12-question Placement Test, and 50 searchable real-life roleplay situations that launch straight into voice practice.
-- **SM-2 Spaced Repetition Flashcards**: Flip-card review with exact SM-2 interval scheduling (`Again`, `Hard`, `Good`, `Easy`), searchable library, manual creation, pause/resume, deletion, and sample card generation.
-- **Global Tutor Memories**: Cross-language coaching notes (recurring errors, topics, progress notes, preferences) stored locally alongside user preferences.
-- **Local Persistence**: All records are stored on-device with **Room** (`SQLite` + KSP) and user settings with **DataStore**.
+- **Voice-First Coaching + Modo Conversa Contínua**: Animated Chispa mascot with **Hold to Speak** mode and an optional **Modo Conversa** toggle (persisted in DataStore). When enabled, the mic stays active with a pulsing red indicator and waveform, automatically submits after ~1.8s of silence, reopens after Chispa finishes speaking (TTS), and supports instant barge-in interruption.
+- **20 Target Languages (Isolated Progress)**: Canonical default `en-GB` (with `en-US` and 18 other languages). Each language tracks isolated study plans, lessons, flashcards, conversations, XP, and streaks.
+- **Offline-First + Supabase Auth & Sync**: Room + DataStore remain the local source of truth. When signed in with Supabase Auth (email + password) in **Settings → Conta e Sincronização**, `tutor_memories` and `language_progress` sync automatically without breaking offline mode.
+- **Structured Tutor Feedback**: Every turn returns **Correction**, **Roast**, and **Next Challenge** tuned to CEFR level (`A1`–`C2`) and Roast Intensity (`Playful`, `Spicy`, `Surgical`).
+- **Companion Web PWA (`/web`)**: Next.js 15 App Router PWA sharing the same Supabase tables and Qwen response format, featuring login/sign-up, text chat (via server-side `/api/chat`), basic **Web Speech API** voice input/output + continuous toggle, progress view, and memories management.
 
-## AI & Cloud Configuration
+## Secrets & Backend Setup
 
-- **Qwen AI Tutor (`QwenTutorAiRepository`)**: Calls the OpenAI-compatible endpoint (`https://api.uncensoredllm.ai/v1/chat/completions`, model `qwen4-35b-a3b-uncensored`) with a dynamic system prompt (target/native language, CEFR level, roast intensity, active situation, and latest tutor memories) using the `[CORREÇÃO] ... [ROAST] ... [DESAFIO] ...` format.
-- **How to configure secrets**: Open the **Secrets panel in AI Studio** and add `QWEN_API_KEY` (and optionally `SUPABASE_URL` / `SUPABASE_ANON_KEY`). Values are injected into `.env` and exposed via `BuildConfig` using the Secrets Gradle Plugin. Do **not** hardcode keys or commit `.env` (`.env.example` contains placeholder names only).
-- **Offline fallback**: When `QWEN_API_KEY` is missing/placeholder, or when the device is offline or the API returns an error, Chispa automatically falls back to `LocalPlaceholderTutorAiRepository`. Room + DataStore remain the local source of truth.
-- **Supabase Skeleton (`SupabaseRepository`)**: Prepared with stub methods for saving/fetching tutor memories and language progress (not yet wired to UI screens). Never place a Supabase `service_role` key in the Android app.
+### 1. Supabase database schema
+Run `supabase/schema.sql` in your Supabase project's **SQL Editor** to create `tutor_memories` and `language_progress` with **Row Level Security (RLS)** enabled so every user only accesses their own data.
+
+### 2. Android secrets (AI Studio Secrets panel)
+Open the **Secrets panel in AI Studio** and configure:
+- `QWEN_API_KEY`: Bearer token for `https://api.uncensoredllm.ai/v1/chat/completions` (`qwen4-35b-a3b-uncensored`). If omitted, Chispa automatically falls back to `LocalPlaceholderTutorAiRepository`.
+- `SUPABASE_URL`: Your Supabase project URL (`https://<ref>.supabase.co`).
+- `SUPABASE_ANON_KEY`: Your Supabase **public anon key** (never use `service_role` in Android or web clients).
+
+Secrets are injected into `.env` and exposed via `BuildConfig` using the Secrets Gradle Plugin. Placeholder defaults live in `.env.example`.
+
+## Running the Web Version (`/web`)
+
+```bash
+cd web
+cp .env.example .env.local
+# Fill in server-only QWEN_API_KEY, NEXT_PUBLIC_SUPABASE_URL, and NEXT_PUBLIC_SUPABASE_ANON_KEY
+npm install
+npm run dev
+```
+
+On the web app, `QWEN_API_KEY` stays strictly server-side inside `/web/src/app/api/chat/route.ts`. When omitted, the web app also falls back to offline example responses.
 
 ## Tech Stack
 
-- Kotlin + Jetpack Compose (Material 3)
-- AGP `9.1.1` (built-in Kotlin) + KSP `2.3.6` + Secrets Gradle Plugin `2.0.1`
-- Navigation Compose (`@Serializable` type-safe routes) with adaptive `NavigationBar` / `NavigationRail`
-- Room `2.7.1`, DataStore `1.1.4`, Kotlin Coroutines, Kotlinx Serialization
-- Ktor Client `3.2.2` (`android` engine + `content-negotiation`), Supabase Kotlin `3.2.0` (`postgrest-kt`)
-- Bundled local fonts: Space Grotesk, Plus Jakarta Sans, JetBrains Mono
-- Custom adaptive launcher icon and generated Chispa artwork
+- **Android**: Kotlin, Jetpack Compose (Material 3), AGP `9.1.1`, KSP `2.3.6`, Secrets Gradle Plugin `2.0.1`, Room `2.7.1`, DataStore `1.1.4`, Navigation Compose, Ktor `3.2.2`, Supabase Kotlin `3.2.0` (`auth-kt` + `postgrest-kt`)
+- **Web (`/web`)**: Next.js `15`, React `19`, TypeScript, Tailwind CSS `4`, `@supabase/supabase-js`, Web Speech API, PWA manifest + service worker
+- **Database**: Shared RLS-protected Supabase schema in `supabase/schema.sql`

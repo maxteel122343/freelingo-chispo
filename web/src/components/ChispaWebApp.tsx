@@ -1,0 +1,776 @@
+'use client'
+
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  Brain,
+  Flame,
+  LogOut,
+  MessageSquare,
+  Mic,
+  MicOff,
+  Send,
+  Trash2,
+  TrendingUp,
+  User,
+  Volume2,
+} from 'lucide-react'
+import type { Session } from '@supabase/supabase-js'
+import { getSupabaseBrowserClient, isSupabaseConfigured } from '@/lib/supabase'
+import { buildPlaceholderReply } from '@/lib/tutorPrompt'
+import {
+  CEFR_LEVELS,
+  CefrLevel,
+  ChatTurn,
+  DEFAULT_TARGET_CODE,
+  getLanguageByCode,
+  MemoryCategory,
+  RemoteLanguageProgress,
+  RemoteTutorMemory,
+  ROAST_OPTIONS,
+  RoastIntensity,
+  SUPPORTED_LANGUAGES,
+  TutorReply,
+} from '@/lib/types'
+
+type ActiveTab = 'chat' | 'progress' | 'memories' | 'auth'
+
+interface WebSpeechRecognitionEvent {
+  results: {
+    [index: number]: { [index: number]: { transcript: string } }
+  }
+}
+
+interface WebSpeechRecognition {
+  lang: string
+  interimResults: boolean
+  continuous: boolean
+  onresult: ((e: WebSpeechRecognitionEvent) => void) | null
+  onerror: (() => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+}
+
+type SpeechCtor = new () => WebSpeechRecognition
+
+export function ChispaWebApp() {
+  const [tab, setTab] = useState<ActiveTab>('chat')
+  const [session, setSession] = useState<Session | null>(null)
+  const [offlineMode, setOfflineMode] = useState(!isSupabaseConfigured)
+
+  // Auth form
+  const [isSignUp, setIsSignUp] = useState(false)
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [authError, setAuthError] = useState<string | null>(null)
+  const [authInfo, setAuthInfo] = useState<string | null>(null)
+  const [authBusy, setAuthBusy] = useState(false)
+
+  // Learning state (mirrors Android contract)
+  const [targetLang, setTargetLang] = useState<string>(DEFAULT_TARGET_CODE)
+  const [cefrLevel, setCefrLevel] = useState<CefrLevel>('A1')
+  const [roastIntensity, setRoastIntensity] = useState<RoastIntensity>('SPICY')
+  const [progressList, setProgressList] = useState<RemoteLanguageProgress[]>([
+    {
+      language_code: DEFAULT_TARGET_CODE,
+      cefr_level: 'A1',
+      xp_total: 0,
+      streak_days: 0,
+      last_active_date: null,
+      updated_at_epoch_ms: Date.now(),
+    },
+  ])
+  const [memories, setMemories] = useState<RemoteTutorMemory[]>([])
+  const [newMemory, setNewMemory] = useState('')
+  const [newMemoryCategory, setNewMemoryCategory] = useState<MemoryCategory>('RECURRING_ERROR')
+
+  // Chat & Voice
+  const [turns, setTurns] = useState<ChatTurn[]>([])
+  const [inputText, setInputText] = useState('')
+  const [sending, setSending] = useState(false)
+  const [isListening, setIsListening] = useState(false)
+  const [continuousVoice, setContinuousVoice] = useState(false)
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null)
+  const recognitionRef = useRef<WebSpeechRecognition | null>(null)
+  const chatEndRef = useRef<HTMLDivElement | null>(null)
+
+  const supabase = getSupabaseBrowserClient()
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [turns, sending])
+
+  useEffect(() => {
+    if (!supabase) return
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session)
+      if (data.session) {
+        setOfflineMode(false)
+        void loadCloudData(data.session.user.id)
+      }
+    })
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession)
+      if (nextSession) {
+        setOfflineMode(false)
+        void loadCloudData(nextSession.user.id)
+      }
+    })
+    return () => subscription.unsubscribe()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  async function loadCloudData(userId: string) {
+    if (!supabase) return
+    const [progRes, memRes] = await Promise.all([
+      supabase.from('language_progress').select('*').eq('user_id', userId),
+      supabase
+        .from('tutor_memories')
+        .select('*')
+        .eq('user_id', userId)
+        .order('created_at_epoch_ms', { ascending: false }),
+    ])
+
+    if (!progRes.error && progRes.data && progRes.data.length > 0) {
+      const typed = progRes.data as RemoteLanguageProgress[]
+      setProgressList(typed)
+      const active = typed.find((p) => p.language_code === targetLang) ?? typed[0]
+      if (active) {
+        setCefrLevel(active.cefr_level)
+      }
+    }
+    if (!memRes.error && memRes.data) {
+      setMemories(memRes.data as RemoteTutorMemory[])
+    }
+  }
+
+  async function handleAuthSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    if (!supabase) return
+    setAuthBusy(true)
+    setAuthError(null)
+    setAuthInfo(null)
+    try {
+      if (isSignUp) {
+        const { data, error } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+        })
+        if (error) {
+          setAuthError(error.message)
+        } else if (data.session) {
+          setTab('chat')
+        } else {
+          setAuthInfo('Conta criada! Verifique seu e-mail para confirmar.')
+        }
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        })
+        if (error) {
+          setAuthError(error.message)
+        } else {
+          setTab('chat')
+        }
+      }
+    } finally {
+      setAuthBusy(false)
+    }
+  }
+
+  async function handleSignOut() {
+    if (!supabase) return
+    await supabase.auth.signOut()
+    setSession(null)
+  }
+
+  function speakText(text: string) {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
+    window.speechSynthesis.cancel()
+    const lang = getLanguageByCode(targetLang)
+    const utter = new SpeechSynthesisUtterance(text)
+    utter.lang = lang.bcp47
+    utter.rate = 0.98
+    utter.onend = () => {
+      if (continuousVoice) {
+        startListening()
+      }
+    }
+    window.speechSynthesis.speak(utter)
+  }
+
+  async function awardXp(xpDelta: number) {
+    const today = new Date().toISOString().slice(0, 10)
+    const existing = progressList.find((p) => p.language_code === targetLang)
+    const updated: RemoteLanguageProgress = {
+      user_id: session?.user.id,
+      language_code: targetLang,
+      cefr_level: cefrLevel,
+      xp_total: (existing?.xp_total ?? 0) + xpDelta,
+      streak_days: existing?.last_active_date === today ? Math.max(1, existing.streak_days) : (existing?.streak_days ?? 0) + 1,
+      last_active_date: today,
+      updated_at_epoch_ms: Date.now(),
+    }
+    setProgressList((prev) => {
+      const rest = prev.filter((p) => p.language_code !== targetLang)
+      return [updated, ...rest]
+    })
+    if (supabase && session) {
+      await supabase.from('language_progress').upsert(updated, {
+        onConflict: 'user_id,language_code',
+      })
+    }
+  }
+
+  async function sendMessage(rawText: string) {
+    const clean = rawText.trim()
+    if (!clean || sending) return
+    setInputText('')
+    setSending(true)
+
+    const userTurn: ChatTurn = {
+      id: `u-${Date.now()}`,
+      role: 'user',
+      userText: clean,
+      createdAt: Date.now(),
+    }
+    setTurns((prev) => [...prev, userTurn])
+
+    let reply: TutorReply
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (session?.access_token) {
+        headers.Authorization = `Bearer ${session.access_token}`
+      }
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          userText: clean,
+          targetLanguageCode: targetLang,
+          nativeLanguageCode: 'pt-BR',
+          cefrLevel,
+          roastIntensity,
+          memories: memories.slice(0, 10).map((m) => ({
+            category: m.category,
+            content: m.content,
+          })),
+        }),
+      })
+      if (!res.ok) throw new Error('API error')
+      reply = (await res.json()) as TutorReply
+    } catch {
+      reply = buildPlaceholderReply({
+        userText: clean,
+        targetLanguageCode: targetLang,
+        cefrLevel,
+        roastIntensity,
+      })
+    }
+
+    const aiTurn: ChatTurn = {
+      id: `a-${Date.now()}`,
+      role: 'assistant',
+      reply,
+      createdAt: Date.now(),
+    }
+    setTurns((prev) => [...prev, aiTurn])
+    setSending(false)
+    void awardXp(reply.xpAwarded)
+    if (continuousVoice) {
+      speakText(reply.spokenText)
+    }
+  }
+
+  function startListening() {
+    if (typeof window === 'undefined') return
+    const w = window as unknown as {
+      SpeechRecognition?: SpeechCtor
+      webkitSpeechRecognition?: SpeechCtor
+    }
+    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition
+    if (!Ctor) {
+      setVoiceNotice('Seu navegador não suporta Web Speech API. Use o campo de texto abaixo.')
+      return
+    }
+    setVoiceNotice(null)
+    window.speechSynthesis?.cancel()
+    const recognition = new Ctor()
+    recognition.lang = getLanguageByCode(targetLang).bcp47
+    recognition.interimResults = false
+    recognition.continuous = false
+    recognition.onresult = (event) => {
+      const transcript = event.results?.[0]?.[0]?.transcript?.trim()
+      if (transcript) {
+        void sendMessage(transcript)
+      }
+    }
+    recognition.onerror = () => {
+      setIsListening(false)
+      setVoiceNotice('Não foi possível captar áudio. Tente novamente ou digite.')
+    }
+    recognition.onend = () => setIsListening(false)
+    recognitionRef.current = recognition
+    setIsListening(true)
+    recognition.start()
+  }
+
+  function stopListening() {
+    recognitionRef.current?.stop()
+    setIsListening(false)
+  }
+
+  async function handleAddMemory(e: React.FormEvent) {
+    e.preventDefault()
+    const clean = newMemory.trim()
+    if (!clean) return
+    const entry: RemoteTutorMemory = {
+      user_id: session?.user.id,
+      content: clean,
+      category: newMemoryCategory,
+      study_language_code: targetLang,
+      created_at_epoch_ms: Date.now(),
+    }
+    setMemories((prev) => [entry, ...prev])
+    setNewMemory('')
+    if (supabase && session) {
+      await supabase.from('tutor_memories').upsert(entry, {
+        onConflict: 'user_id,study_language_code,content',
+      })
+    }
+  }
+
+  async function handleDeleteMemory(item: RemoteTutorMemory) {
+    setMemories((prev) =>
+      prev.filter(
+        (m) => !(m.content === item.content && m.study_language_code === item.study_language_code)
+      )
+    )
+    if (supabase && session) {
+      await supabase
+        .from('tutor_memories')
+        .delete()
+        .eq('user_id', session.user.id)
+        .eq('study_language_code', item.study_language_code)
+        .eq('content', item.content)
+    }
+  }
+
+  const activeProgress = progressList.find((p) => p.language_code === targetLang)
+  const activeLangMeta = getLanguageByCode(targetLang)
+
+  return (
+    <div className="mx-auto flex min-h-screen max-w-3xl flex-col px-4 py-4">
+      {/* Header */}
+      <header className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#EADFCE] bg-white px-4 py-3 shadow-sm">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-orange-500 text-lg font-bold text-white">
+            C
+          </div>
+          <div>
+            <h1 className="text-base font-bold leading-tight text-gray-900">Chispa Web</h1>
+            <p className="text-xs text-gray-500">
+              {activeLangMeta.flagEmoji} {activeLangMeta.name} · {cefrLevel} ·{' '}
+              {activeProgress?.xp_total ?? 0} XP
+            </p>
+          </div>
+        </div>
+
+        <nav className="flex items-center gap-1">
+          {(
+            [
+              ['chat', 'Chat', MessageSquare],
+              ['progress', 'Progresso', TrendingUp],
+              ['memories', 'Memórias', Brain],
+              ['auth', session ? 'Conta' : 'Entrar', User],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              onClick={() => setTab(id)}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-sm font-medium transition ${
+                tab === id
+                  ? 'bg-orange-100 text-orange-800'
+                  : 'text-gray-600 hover:bg-orange-50'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span className="hidden sm:inline">{label}</span>
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex flex-1 flex-col">
+        {tab === 'chat' && (
+          <div className="flex flex-1 flex-col gap-3">
+            {/* Quick Controls */}
+            <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[#EADFCE] bg-white p-3">
+              <select
+                value={targetLang}
+                onChange={(e) => setTargetLang(e.target.value)}
+                aria-label="Idioma alvo"
+                className="rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-3 py-1.5 text-sm font-medium"
+              >
+                {SUPPORTED_LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.flagEmoji} {l.name}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={cefrLevel}
+                onChange={(e) => setCefrLevel(e.target.value as CefrLevel)}
+                aria-label="Nível CEFR"
+                className="rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-3 py-1.5 text-sm font-medium"
+              >
+                {CEFR_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {lvl}
+                  </option>
+                ))}
+              </select>
+
+              <div className="flex items-center gap-1">
+                {ROAST_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    onClick={() => setRoastIntensity(opt.value)}
+                    className={`rounded-xl px-2.5 py-1.5 text-xs font-semibold transition ${
+                      roastIntensity === opt.value
+                        ? 'bg-orange-500 text-white'
+                        : 'bg-[#FFF8F1] text-gray-700 hover:bg-orange-100'
+                    }`}
+                  >
+                    {opt.emoji} {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <label className="ml-auto inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-gray-700">
+                <span
+                  className={`h-2.5 w-2.5 rounded-full ${
+                    isListening
+                      ? 'animate-pulse bg-red-600'
+                      : continuousVoice
+                        ? 'bg-red-400'
+                        : 'bg-gray-300'
+                  }`}
+                />
+                Modo Conversa
+                <input
+                  type="checkbox"
+                  checked={continuousVoice}
+                  onChange={(e) => setContinuousVoice(e.target.checked)}
+                  className="h-4 w-4 accent-orange-500"
+                />
+              </label>
+            </div>
+
+            {voiceNotice && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                {voiceNotice}
+              </div>
+            )}
+
+            {/* Chat Feed */}
+            <div className="flex-1 space-y-3 overflow-y-auto rounded-2xl border border-[#EADFCE] bg-white p-4">
+              {turns.length === 0 && (
+                <div className="py-10 text-center text-sm text-gray-500">
+                  <Flame className="mx-auto mb-2 h-8 w-8 text-orange-500" />
+                  <p className="font-semibold text-gray-800">Fale ou escreva em {activeLangMeta.name}</p>
+                  <p className="mt-1">
+                    O Chispa responde com <strong>[CORREÇÃO]</strong>, <strong>[ROAST]</strong> e{' '}
+                    <strong>[DESAFIO]</strong>.
+                  </p>
+                  {!session && !offlineMode && (
+                    <button
+                      onClick={() => setTab('auth')}
+                      className="mt-3 text-xs font-semibold text-orange-700 underline"
+                    >
+                      Entrar para sincronizar progresso e memórias
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {turns.map((turn) =>
+                turn.role === 'user' ? (
+                  <div key={turn.id} className="flex justify-end">
+                    <div className="max-w-[82%] rounded-2xl bg-orange-500 px-4 py-2.5 text-sm text-white">
+                      {turn.userText}
+                    </div>
+                  </div>
+                ) : (
+                  turn.reply && (
+                    <div
+                      key={turn.id}
+                      className="max-w-[90%] space-y-2 rounded-2xl border border-[#EADFCE] bg-[#FFF8F1] p-4 text-sm"
+                    >
+                      {turn.reply.isPlaceholder && (
+                        <span className="inline-block rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-800">
+                          Resposta de exemplo (offline)
+                        </span>
+                      )}
+                      <div>
+                        <p className="text-[11px] font-bold uppercase text-green-700">Correção</p>
+                        <p className="text-gray-900">{turn.reply.correction}</p>
+                      </div>
+                      {turn.reply.roast && (
+                        <div>
+                          <p className="text-[11px] font-bold uppercase text-orange-600">Roast</p>
+                          <p className="text-gray-900">{turn.reply.roast}</p>
+                        </div>
+                      )}
+                      {turn.reply.nextChallenge && (
+                        <div>
+                          <p className="text-[11px] font-bold uppercase text-blue-700">Desafio</p>
+                          <p className="text-gray-900">{turn.reply.nextChallenge}</p>
+                        </div>
+                      )}
+                      <button
+                        onClick={() => speakText(turn.reply!.spokenText)}
+                        className="inline-flex items-center gap-1 pt-1 text-xs font-semibold text-orange-700 hover:underline"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" /> Ouvir
+                      </button>
+                    </div>
+                  )
+                )
+              )}
+              {sending && <p className="text-xs italic text-gray-500">Chispa está preparando um roast…</p>}
+              <div ref={chatEndRef} />
+            </div>
+
+            {/* Composer */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void sendMessage(inputText)
+              }}
+              className="flex items-center gap-2"
+            >
+              <button
+                type="button"
+                onClick={() => (isListening ? stopListening() : startListening())}
+                aria-label={isListening ? 'Parar microfone' : 'Falar'}
+                className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl text-white transition ${
+                  isListening ? 'bg-red-600' : 'bg-gray-800 hover:bg-gray-900'
+                }`}
+              >
+                {isListening ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+              </button>
+              <input
+                type="text"
+                value={inputText}
+                onChange={(e) => setInputText(e.target.value)}
+                placeholder={`Escreva em ${activeLangMeta.name}…`}
+                className="h-12 flex-1 rounded-2xl border border-[#EADFCE] bg-white px-4 text-sm outline-none focus:border-orange-500"
+              />
+              <button
+                type="submit"
+                disabled={sending || !inputText.trim()}
+                aria-label="Enviar mensagem"
+                className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-orange-500 text-white disabled:opacity-50"
+              >
+                <Send className="h-5 w-5" />
+              </button>
+            </form>
+          </div>
+        )}
+
+        {tab === 'progress' && (
+          <section className="space-y-3 rounded-2xl border border-[#EADFCE] bg-white p-5">
+            <h2 className="text-lg font-bold text-gray-900">Progresso por idioma</h2>
+            <p className="text-xs text-gray-500">
+              {session
+                ? `Sincronizado com ${session.user.email} via Supabase.`
+                : 'Modo local — entre na sua conta para sincronizar com o app Android.'}
+            </p>
+            <div className="space-y-2">
+              {progressList.map((item) => {
+                const meta = getLanguageByCode(item.language_code)
+                return (
+                  <div
+                    key={item.language_code}
+                    className="flex items-center justify-between rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-4 py-3"
+                  >
+                    <div>
+                      <p className="font-semibold text-gray-900">
+                        {meta.flagEmoji} {meta.name}
+                      </p>
+                      <p className="text-xs text-gray-600">CEFR {item.cefr_level}</p>
+                    </div>
+                    <div className="text-right">
+                      <p className="font-bold text-orange-700">{item.xp_total} XP</p>
+                      <p className="text-xs text-gray-600">{item.streak_days}d streak</p>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+        )}
+
+        {tab === 'memories' && (
+          <section className="space-y-4 rounded-2xl border border-[#EADFCE] bg-white p-5">
+            <div>
+              <h2 className="text-lg font-bold text-gray-900">Memórias do tutor</h2>
+              <p className="text-xs text-gray-500">
+                Compartilhadas entre todos os idiomas e enviadas no prompt do Qwen.
+              </p>
+            </div>
+
+            <form onSubmit={(e) => void handleAddMemory(e)} className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={newMemory}
+                onChange={(e) => setNewMemory(e.target.value)}
+                placeholder="Ex: sempre confundo 'for' e 'since'"
+                className="flex-1 rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-3 py-2 text-sm"
+              />
+              <select
+                value={newMemoryCategory}
+                onChange={(e) => setNewMemoryCategory(e.target.value as MemoryCategory)}
+                className="rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-3 py-2 text-sm"
+              >
+                <option value="RECURRING_ERROR">Erro recorrente</option>
+                <option value="TOPIC">Tópico</option>
+                <option value="PROGRESS">Progresso</option>
+                <option value="PREFERENCE">Preferência</option>
+              </select>
+              <button
+                type="submit"
+                className="rounded-xl bg-orange-500 px-4 py-2 text-sm font-semibold text-white"
+              >
+                Salvar
+              </button>
+            </form>
+
+            {memories.length === 0 ? (
+              <p className="text-sm text-gray-500">Nenhuma memória salva ainda.</p>
+            ) : (
+              <ul className="space-y-2">
+                {memories.map((m, i) => (
+                  <li
+                    key={`${m.study_language_code}-${m.content}-${i}`}
+                    className="flex items-start justify-between gap-2 rounded-xl border border-[#EADFCE] bg-[#FFF8F1] px-3 py-2.5"
+                  >
+                    <div>
+                      <p className="text-[11px] font-bold uppercase text-orange-700">
+                        {m.category} · {m.study_language_code}
+                      </p>
+                      <p className="text-sm text-gray-900">{m.content}</p>
+                    </div>
+                    <button
+                      onClick={() => void handleDeleteMemory(m)}
+                      aria-label="Excluir memória"
+                      className="rounded-lg p-1.5 text-red-600 hover:bg-red-50"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+
+        {tab === 'auth' && (
+          <section className="mx-auto w-full max-w-md space-y-4 rounded-2xl border border-[#EADFCE] bg-white p-6">
+            {session ? (
+              <div className="space-y-3 text-center">
+                <p className="text-sm text-gray-600">Conectado como</p>
+                <p className="font-bold text-gray-900">{session.user.email}</p>
+                <button
+                  onClick={() => void handleSignOut()}
+                  className="inline-flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-sm font-semibold text-red-700"
+                >
+                  <LogOut className="h-4 w-4" /> Sair
+                </button>
+              </div>
+            ) : (
+              <>
+                <h2 className="text-lg font-bold text-gray-900">
+                  {isSignUp ? 'Criar conta Chispa' : 'Entrar no Chispa'}
+                </h2>
+                {!isSupabaseConfigured && (
+                  <p className="rounded-xl bg-amber-50 p-3 text-xs text-amber-900">
+                    Configure <code>NEXT_PUBLIC_SUPABASE_URL</code> e{' '}
+                    <code>NEXT_PUBLIC_SUPABASE_ANON_KEY</code> em <code>web/.env.local</code> para
+                    ativar login e sincronização.
+                  </p>
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsSignUp(false)}
+                    className={`flex-1 rounded-xl py-2 text-sm font-semibold ${
+                      !isSignUp ? 'bg-orange-100 text-orange-800' : 'bg-[#FFF8F1] text-gray-600'
+                    }`}
+                  >
+                    Entrar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsSignUp(true)}
+                    className={`flex-1 rounded-xl py-2 text-sm font-semibold ${
+                      isSignUp ? 'bg-orange-100 text-orange-800' : 'bg-[#FFF8F1] text-gray-600'
+                    }`}
+                  >
+                    Criar conta
+                  </button>
+                </div>
+
+                <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="seu@email.com"
+                    className="w-full rounded-xl border border-[#EADFCE] px-3 py-2.5 text-sm"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Senha (mín. 6 caracteres)"
+                    className="w-full rounded-xl border border-[#EADFCE] px-3 py-2.5 text-sm"
+                  />
+                  {authError && <p className="text-xs text-red-600">{authError}</p>}
+                  {authInfo && <p className="text-xs text-orange-700">{authInfo}</p>}
+                  <button
+                    type="submit"
+                    disabled={!isSupabaseConfigured || authBusy}
+                    className="w-full rounded-xl bg-orange-500 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
+                  >
+                    {authBusy ? 'Aguarde…' : isSignUp ? 'Criar conta' : 'Entrar'}
+                  </button>
+                </form>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOfflineMode(true)
+                    setTab('chat')
+                  }}
+                  className="w-full py-2 text-xs font-semibold text-gray-500 hover:underline"
+                >
+                  Continuar offline
+                </button>
+              </>
+            )}
+          </section>
+        )}
+      </main>
+    </div>
+  )
+}

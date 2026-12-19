@@ -15,7 +15,8 @@ import java.util.UUID
 
 /**
  * Coordinates Android SpeechRecognizer (STT) and TextToSpeech (TTS) with
- * explicit BCP-47 language selection and instant barge-in interruption.
+ * explicit BCP-47 language selection, optional continuous hands-free mode
+ * (auto-submit after ~1.8s silence), and instant barge-in interruption.
  */
 class VoiceController(
     context: Context,
@@ -24,6 +25,7 @@ class VoiceController(
     private val onAudioLevel: (Float) -> Unit,
     private val onError: (String) -> Unit,
     private val onSpeakingChanged: (Boolean) -> Unit,
+    private val onSilenceTimeout: () -> Unit = {},
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -31,6 +33,25 @@ class VoiceController(
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var isListening = false
+    private var isContinuousSession = false
+    private var latestPartialText = ""
+
+    private val silenceSubmitRunnable = Runnable {
+        if (isListening && isContinuousSession && latestPartialText.isNotBlank()) {
+            val captured = latestPartialText.trim()
+            latestPartialText = ""
+            isListening = false
+            onAudioLevel(0f)
+            try {
+                speechRecognizer?.cancel()
+            } catch (_: Throwable) {
+                // Safe cancel
+            }
+            if (captured.isNotEmpty()) {
+                onFinalResult(captured)
+            }
+        }
+    }
 
     init {
         try {
@@ -62,10 +83,15 @@ class VoiceController(
         false
     }
 
-    fun startListening(bcp47Language: String) {
+    fun startListening(bcp47Language: String, continuousMode: Boolean = false) {
         mainHandler.post {
             stopSpeakingInternal()
+            clearSilenceTimer()
+            latestPartialText = ""
+            isContinuousSession = continuousMode
+
             if (!isSpeechRecognitionAvailable()) {
+                isContinuousSession = false
                 onError("Speech recognition isn't available on this device. Tap Type to chat!")
                 return@post
             }
@@ -85,12 +111,23 @@ class VoiceController(
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, bcp47Language)
                     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    if (continuousMode) {
+                        putExtra(
+                            RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                            CONTINUOUS_SILENCE_MS,
+                        )
+                        putExtra(
+                            RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                            1500L,
+                        )
+                    }
                 }
                 isListening = true
                 onAudioLevel(0.15f)
                 speechRecognizer?.startListening(intent)
             } catch (_: Throwable) {
                 isListening = false
+                isContinuousSession = false
                 onAudioLevel(0f)
                 onError("Couldn't start the microphone recognizer. Tap Type to chat instead.")
             }
@@ -99,6 +136,8 @@ class VoiceController(
 
     fun stopListening() {
         mainHandler.post {
+            clearSilenceTimer()
+            latestPartialText = ""
             if (isListening) {
                 isListening = false
                 try {
@@ -108,6 +147,21 @@ class VoiceController(
                 }
                 onAudioLevel(0f)
             }
+        }
+    }
+
+    fun cancelListening() {
+        mainHandler.post {
+            clearSilenceTimer()
+            latestPartialText = ""
+            isContinuousSession = false
+            isListening = false
+            try {
+                speechRecognizer?.cancel()
+            } catch (_: Throwable) {
+                // Ignore transient cancel errors
+            }
+            onAudioLevel(0f)
         }
     }
 
@@ -147,6 +201,16 @@ class VoiceController(
         onSpeakingChanged(false)
     }
 
+    private fun clearSilenceTimer() {
+        mainHandler.removeCallbacks(silenceSubmitRunnable)
+    }
+
+    private fun scheduleSilenceSubmit() {
+        if (!isContinuousSession || latestPartialText.isBlank()) return
+        clearSilenceTimer()
+        mainHandler.postDelayed(silenceSubmitRunnable, CONTINUOUS_SILENCE_MS)
+    }
+
     private fun createListener() = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) = Unit
         override fun onBeginningOfSpeech() = Unit
@@ -159,13 +223,31 @@ class VoiceController(
         override fun onBufferReceived(buffer: ByteArray?) = Unit
 
         override fun onEndOfSpeech() {
+            clearSilenceTimer()
             isListening = false
             onAudioLevel(0f)
         }
 
         override fun onError(error: Int) {
+            clearSilenceTimer()
+            val pending = latestPartialText.trim()
+            latestPartialText = ""
             isListening = false
             onAudioLevel(0f)
+
+            // In continuous mode, treat silence/no-match cleanly without flashing an error banner.
+            if (isContinuousSession &&
+                (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+            ) {
+                if (pending.isNotEmpty()) {
+                    onFinalResult(pending)
+                } else {
+                    onSilenceTimeout()
+                }
+                return
+            }
+
+            isContinuousSession = false
             val msg = when (error) {
                 SpeechRecognizer.ERROR_AUDIO -> "Audio recording issue. Try again or tap Type."
                 SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that — hold to speak again or tap Type."
@@ -179,6 +261,9 @@ class VoiceController(
         }
 
         override fun onResults(results: Bundle?) {
+            clearSilenceTimer()
+            val fallbackPartial = latestPartialText.trim()
+            latestPartialText = ""
             isListening = false
             onAudioLevel(0f)
             val text = results
@@ -186,8 +271,11 @@ class VoiceController(
                 ?.firstOrNull()
                 ?.trim()
                 .orEmpty()
+                .ifEmpty { fallbackPartial }
             if (text.isNotEmpty()) {
                 onFinalResult(text)
+            } else if (isContinuousSession) {
+                onSilenceTimeout()
             } else {
                 onError("Didn't catch any words. Try again or tap Type.")
             }
@@ -200,7 +288,9 @@ class VoiceController(
                 ?.trim()
                 .orEmpty()
             if (text.isNotEmpty()) {
+                latestPartialText = text
                 onPartialResult(text)
+                scheduleSilenceSubmit()
             }
         }
 
@@ -209,6 +299,9 @@ class VoiceController(
 
     fun release() {
         mainHandler.post {
+            clearSilenceTimer()
+            isContinuousSession = false
+            isListening = false
             try {
                 speechRecognizer?.destroy()
             } catch (_: Throwable) {
@@ -223,5 +316,9 @@ class VoiceController(
             }
             tts = null
         }
+    }
+
+    companion object {
+        const val CONTINUOUS_SILENCE_MS = 1800L
     }
 }

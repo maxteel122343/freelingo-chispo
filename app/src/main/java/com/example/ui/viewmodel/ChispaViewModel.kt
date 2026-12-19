@@ -23,9 +23,13 @@ import com.example.data.model.StudySituation
 import com.example.data.model.SupportedLanguages
 import com.example.data.model.VoiceInteractionState
 import com.example.data.model.VoicePhase
+import com.example.data.remote.AuthUiState
+import com.example.data.remote.SupabaseRepository
 import com.example.data.repository.ChispaRepository
 import com.example.data.voice.VoiceController
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -46,11 +50,16 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     } else {
         placeholderAiRepository
     }
+    private val supabaseRepository = SupabaseRepository()
     private val repository = ChispaRepository(
         dao = database.dao(),
         preferencesStore = preferencesStore,
         aiRepository = aiRepository,
+        supabaseRepository = supabaseRepository,
     )
+
+    val isLiveAiEnabled: Boolean = !aiRepository.isPlaceholderMode
+    val authState: StateFlow<AuthUiState> = supabaseRepository.authState
 
     val preferences: StateFlow<UserPreferences> = repository.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserPreferences())
@@ -109,7 +118,22 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     private val _isInitialized = MutableStateFlow(false)
     val isInitialized: StateFlow<Boolean> = _isInitialized.asStateFlow()
 
+    private val _isSyncing = MutableStateFlow(false)
+    val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    private val _isAuthBusy = MutableStateFlow(false)
+    val isAuthBusy: StateFlow<Boolean> = _isAuthBusy.asStateFlow()
+
+    private val _authError = MutableStateFlow<String?>(null)
+    val authError: StateFlow<String?> = _authError.asStateFlow()
+
+    private val _authInfo = MutableStateFlow<String?>(null)
+    val authInfo: StateFlow<String?> = _authInfo.asStateFlow()
+
     private var voiceConversationId: Long? = null
+    private var continuousRestartJob: Job? = null
+    private var pendingContinuousRestart = false
+    private var isVoiceScreenActive = true
 
     private val voiceController = VoiceController(
         context = application,
@@ -141,6 +165,17 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     current
                 }
+            }
+            if (!speaking && pendingContinuousRestart && preferences.value.conversationModeEnabled && isVoiceScreenActive) {
+                pendingContinuousRestart = false
+                scheduleContinuousRestart(delayMs = 350L)
+            }
+        },
+        onSilenceTimeout = {
+            if (preferences.value.conversationModeEnabled && isVoiceScreenActive) {
+                scheduleContinuousRestart(delayMs = 250L)
+            } else {
+                _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
             }
         },
     )
@@ -194,9 +229,60 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         _voiceState.value = VoiceInteractionState()
     }
 
+    private fun scheduleContinuousRestart(delayMs: Long) {
+        continuousRestartJob?.cancel()
+        continuousRestartJob = viewModelScope.launch {
+            delay(delayMs)
+            if (preferences.value.conversationModeEnabled &&
+                isVoiceScreenActive &&
+                _voiceState.value.phase == VoicePhase.IDLE
+            ) {
+                startVoiceListening()
+            }
+        }
+    }
+
+    fun setVoiceScreenActive(active: Boolean) {
+        isVoiceScreenActive = active
+        if (!active) {
+            pendingContinuousRestart = false
+            continuousRestartJob?.cancel()
+            if (_voiceState.value.phase == VoicePhase.LISTENING) {
+                voiceController.cancelListening()
+                _voiceState.update { it.copy(phase = VoicePhase.IDLE, audioLevel = 0f) }
+            }
+        }
+    }
+
+    fun setConversationMode(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setConversationMode(enabled)
+            if (enabled) {
+                isVoiceScreenActive = true
+                if (_voiceState.value.phase == VoicePhase.IDLE) {
+                    startVoiceListening()
+                }
+            } else {
+                pendingContinuousRestart = false
+                continuousRestartJob?.cancel()
+                voiceController.cancelListening()
+                _voiceState.update {
+                    if (it.phase == VoicePhase.LISTENING) {
+                        it.copy(phase = VoicePhase.IDLE, audioLevel = 0f)
+                    } else {
+                        it
+                    }
+                }
+            }
+        }
+    }
+
     fun startVoiceListening() {
+        continuousRestartJob?.cancel()
+        pendingContinuousRestart = false
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
         val bcp47 = SupportedLanguages.byCode(code).bcp47
+        val continuous = preferences.value.conversationModeEnabled
         // Instant barge-in: stop TTS immediately before opening mic.
         voiceController.stopSpeaking()
         _voiceState.update {
@@ -206,11 +292,17 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 errorMessage = null,
             )
         }
-        voiceController.startListening(bcp47)
+        voiceController.startListening(bcp47, continuousMode = continuous)
     }
 
     fun stopVoiceListening() {
-        voiceController.stopListening()
+        continuousRestartJob?.cancel()
+        pendingContinuousRestart = false
+        if (preferences.value.conversationModeEnabled) {
+            voiceController.cancelListening()
+        } else {
+            voiceController.stopListening()
+        }
         _voiceState.update { current ->
             if (current.phase == VoicePhase.LISTENING) {
                 current.copy(phase = VoicePhase.IDLE, audioLevel = 0f)
@@ -223,8 +315,10 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
     fun submitVoiceUtterance(text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        continuousRestartJob?.cancel()
         val code = activeLanguage.value?.code ?: SupportedLanguages.DEFAULT_TARGET_CODE
         val situation = _voiceState.value.activeSituation
+        val keepLooping = preferences.value.conversationModeEnabled && isVoiceScreenActive
         viewModelScope.launch {
             _voiceState.update {
                 it.copy(
@@ -250,7 +344,10 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             if (preferences.value.autoSpeakEnabled) {
+                pendingContinuousRestart = keepLooping
                 speakText(reply.spokenText, code)
+            } else if (keepLooping) {
+                scheduleContinuousRestart(delayMs = 350L)
             }
         }
     }
@@ -418,7 +515,73 @@ class ChispaViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { repository.setAutoSpeak(enabled) }
     }
 
+    fun clearAuthMessages() {
+        _authError.value = null
+        _authInfo.value = null
+    }
+
+    fun signIn(email: String, password: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _authError.value = null
+            _authInfo.value = null
+            supabaseRepository.signInWithEmail(email, password)
+                .onSuccess {
+                    _statusBanner.value = "Conta conectada!"
+                    syncWithCloud()
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    _authError.value = err.message ?: "Erro ao entrar."
+                }
+            _isAuthBusy.value = false
+        }
+    }
+
+    fun signUp(email: String, password: String, onSignedIn: () -> Unit) {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _authError.value = null
+            _authInfo.value = null
+            supabaseRepository.signUpWithEmail(email, password)
+                .onSuccess { user ->
+                    if (user != null) {
+                        _statusBanner.value = "Conta criada com sucesso!"
+                        syncWithCloud()
+                        onSignedIn()
+                    } else {
+                        _authInfo.value = "Conta criada! Verifique seu e-mail para confirmar e entrar."
+                    }
+                }
+                .onFailure { err ->
+                    _authError.value = err.message ?: "Erro ao criar conta."
+                }
+            _isAuthBusy.value = false
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            supabaseRepository.signOut()
+                .onSuccess { _statusBanner.value = "Você saiu da conta. Dados locais mantidos." }
+                .onFailure { _statusBanner.value = "Falha ao sair. Tente novamente." }
+        }
+    }
+
+    fun syncWithCloud() {
+        viewModelScope.launch {
+            if (_isSyncing.value) return@launch
+            _isSyncing.value = true
+            repository.syncWithCloud()
+                .onSuccess { msg -> _statusBanner.value = msg }
+                .onFailure { err -> _statusBanner.value = err.message ?: "Falha na sincronização." }
+            _isSyncing.value = false
+        }
+    }
+
     override fun onCleared() {
+        continuousRestartJob?.cancel()
+        pendingContinuousRestart = false
         voiceController.release()
         (aiRepository as? Closeable)?.close()
         super.onCleared()
